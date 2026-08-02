@@ -1,0 +1,74 @@
+# ---------------------------------------------------------------------------
+# Jarvis runtime dependencies (Python 3.12+)
+#
+#   python -m venv .venv
+#   .venv\Scripts\activate
+#   pip install -r requirements.txt
+# ---------------------------------------------------------------------------
+
+# Configuration
+PyYAML>=6.0.1
+
+# Speech to text - SpeechRecognition/Google is the automatic fallback when
+# Whisper (below) is not installed; both are always needed.
+SpeechRecognition>=3.10.0
+
+# Microphone access. If the wheel fails to build on Windows, install the
+# prebuilt one instead:  pip install pipwin && pipwin install pyaudio
+PyAudio>=0.2.14
+
+# Text to speech - offline Windows SAPI5 voices, the automatic fallback when
+# Piper (below) is not set up yet.
+pyttsx3>=2.90
+
+# Process and system inspection
+psutil>=5.9.8
+
+# Ollama planner (Phase 4) - local HTTP only, never sends anything remote
+requests>=2.31.0
+
+# ---------------------------------------------------------------------------
+# Phase 2 - SQLite datastore (Phase 2A). sqlite3 itself is in the stdlib.
+# ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# Phase 2 - desktop runtime + local API (Phase 2B) and dashboard host (2C)
+# ---------------------------------------------------------------------------
+fastapi>=0.115.0
+uvicorn>=0.30.0
+pydantic>=2.7.0
+pystray>=0.19.5
+Pillow>=10.0.0
+pywebview>=5.0
+
+# ---------------------------------------------------------------------------
+# Fully offline voice pipeline - Whisper (STT) and openWakeWord (wake word).
+# This is the v1.0 default (settings.yaml -> speech.engine: whisper,
+# wake_word.engine: openwakeword); Piper (TTS) is a standalone binary, not a
+# pip package, so it is set up separately below. A machine missing either of
+# these two automatically falls back to speech_recognition/google and text
+# wake-word matching instead - see core/engines.py - so it is safe to skip
+# this block while trying Jarvis out, and come back to it later.
+# ---------------------------------------------------------------------------
+faster-whisper>=1.0.0
+openwakeword>=0.6.0
+numpy>=1.26.0
+
+# ---------------------------------------------------------------------------
+# Phase 2 - offline recogniser for SpeechRecognition
+#   settings.yaml -> speech.recognizer: sphinx
+# ---------------------------------------------------------------------------
+# pocketsphinx>=5.0.0
+
+# ---------------------------------------------------------------------------
+# Piper (neural TTS) is a standalone binary, not a pip package.
+# Download it from https://github.com/rhasspy/piper/releases, then set
+#   settings.yaml -> tts.engine: piper, tts.piper.executable, tts.piper.model
+# openWakeWord needs its pretrained models downloaded once:
+#   python -c "import openwakeword.utils; openwakeword.utils.download_models()"
+# ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# Ollama runs as a local service (https://ollama.com). No pip dependency is
+# needed: llm/ollama.py will talk to it over HTTP.
+# ---------------------------------------------------------------------------

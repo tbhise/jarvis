@@ -1,0 +1,322 @@
+@import 'tailwindcss';
+
+/* ---------------------------------------------------------------------------
+   Design tokens.  One place for the palette so pages never hardcode a colour:
+   blue glow, purple accent, cyan highlight, over a near-black base.
+   --------------------------------------------------------------------------- */
+:root {
+  color-scheme: dark;
+
+  /* Dark navy rather than pure black: the blue underneath is what makes the
+     cyan/violet accents read as a HUD instead of as neon on a void. */
+  --bg-base: #070b16;
+  --bg-raised: #0b1122;
+
+  --accent-cyan: 34 211 238;
+  --accent-blue: 96 165 250;
+  --accent-violet: 168 85 247;
+
+  --ok: 52 211 153;
+  --warn: 251 191 36;
+  --bad: 251 113 133;
+
+  /* Layer depth: each step is a slightly brighter glass + a deeper shadow. */
+  --glass-1: linear-gradient(160deg, rgb(255 255 255 / 0.055), rgb(255 255 255 / 0.018));
+  --glass-2: linear-gradient(160deg, rgb(255 255 255 / 0.085), rgb(255 255 255 / 0.03));
+  --hairline: rgb(255 255 255 / 0.08);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  background: var(--bg-base);
+}
+
+body {
+  font-family:
+    'Inter',
+    system-ui,
+    -apple-system,
+    'Segoe UI',
+    Roboto,
+    sans-serif;
+  color: #e6e8f0;
+  /* Tabular figures keep live CPU/RAM/countdown readouts from twitching. */
+  font-variant-numeric: tabular-nums;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  /* Light by default; weight is added deliberately, not inherited. */
+  font-weight: 350;
+  letter-spacing: 0.01em;
+}
+
+/* Display type: thin and widely tracked, the way HUD labels read. */
+.display {
+  font-weight: 300;
+  letter-spacing: -0.02em;
+}
+
+.label-hud {
+  font-weight: 500;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+}
+
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgb(var(--accent-blue) / 0.22);
+  border-radius: 8px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgb(var(--accent-blue) / 0.4);
+  background-clip: content-box;
+}
+
+/* ---------------------------------------------------------------------------
+   Surfaces
+   --------------------------------------------------------------------------- */
+
+.glass {
+  background: var(--glass-1);
+  backdrop-filter: blur(20px) saturate(140%);
+  -webkit-backdrop-filter: blur(20px) saturate(140%);
+  border: 1px solid var(--hairline);
+}
+
+.glass-raised {
+  background: var(--glass-2);
+  backdrop-filter: blur(24px) saturate(150%);
+  -webkit-backdrop-filter: blur(24px) saturate(150%);
+  border: 1px solid rgb(255 255 255 / 0.11);
+}
+
+.glow-border {
+  box-shadow:
+    inset 0 1px 0 0 rgb(255 255 255 / 0.06),
+    0 0 0 1px rgb(var(--accent-blue) / 0.1),
+    0 10px 40px -12px rgb(0 0 0 / 0.65);
+}
+
+/* A soft top-edge highlight - what makes a panel read as glass rather than
+   as a flat grey rectangle. */
+.sheen {
+  position: relative;
+  overflow: hidden;
+}
+.sheen::before {
+  content: '';
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 1px;
+  background: linear-gradient(
+    90deg,
+    transparent,
+    rgb(var(--accent-cyan) / 0.35),
+    transparent
+  );
+}
+
+/* A slow drifting gradient wash.  Animating background-position on a single
+   layer keeps this to one composited paint - no per-frame JS, no canvas. */
+.aurora {
+  background-image: linear-gradient(
+    115deg,
+    rgb(var(--accent-cyan) / 0.14),
+    rgb(var(--accent-violet) / 0.12) 35%,
+    transparent 60%,
+    rgb(var(--accent-blue) / 0.12) 85%
+  );
+  background-size: 260% 260%;
+  animation: aurora-drift 22s ease-in-out infinite;
+}
+
+@keyframes aurora-drift {
+  0%,
+  100% {
+    background-position: 0% 50%;
+  }
+  50% {
+    background-position: 100% 50%;
+  }
+}
+
+/* Minimal line graphics: a faint technical grid, never a chart. */
+.hud-grid {
+  background-image:
+    linear-gradient(rgb(var(--accent-blue) / 0.05) 1px, transparent 1px),
+    linear-gradient(90deg, rgb(var(--accent-blue) / 0.05) 1px, transparent 1px);
+  background-size: 44px 44px;
+}
+
+/* ---------------------------------------------------------------------------
+   Motion.  Everything below animates transform/opacity/filter only, so it
+   stays on the compositor - this process runs all day in a tray.
+   --------------------------------------------------------------------------- */
+
+@keyframes orb-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* Idle: a slow, shallow breath. */
+@keyframes orb-breathe {
+  0%,
+  100% {
+    transform: scale(1);
+    opacity: 0.82;
+  }
+  50% {
+    transform: scale(1.045);
+    opacity: 1;
+  }
+}
+
+/* Listening: a quicker, deeper pulse. */
+@keyframes orb-pulse {
+  0%,
+  100% {
+    transform: scale(1);
+    opacity: 0.9;
+  }
+  50% {
+    transform: scale(1.09);
+    opacity: 1;
+  }
+}
+
+/* Listening: rings travelling outward, like a radar return. */
+@keyframes orb-ring {
+  0% {
+    transform: scale(0.92);
+    opacity: 0.5;
+  }
+  100% {
+    transform: scale(1.6);
+    opacity: 0;
+  }
+}
+
+/* Listening fallback only: the synthetic microphone pulse used when the
+   WebView denies mic access, so no live amplitude is available. When it is,
+   the bars are driven from the real level instead (hooks/useMicLevel). */
+@keyframes wave-bar {
+  0%,
+  100% {
+    transform: scaleY(0.35);
+  }
+  50% {
+    transform: scaleY(1);
+  }
+}
+
+/* Thinking: a highlight sweeping around the rim. */
+@keyframes shimmer {
+  from {
+    background-position: -200% 0;
+  }
+  to {
+    background-position: 200% 0;
+  }
+}
+
+/* Soft particles drifting around the orb. */
+@keyframes particle-drift {
+  0% {
+    transform: translate(0, 0) scale(0.6);
+    opacity: 0;
+  }
+  20% {
+    opacity: 0.7;
+  }
+  100% {
+    transform: translate(var(--dx, 12px), var(--dy, -22px)) scale(1);
+    opacity: 0;
+  }
+}
+
+@keyframes fade-up {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* A live-data dot: present without demanding attention. */
+@keyframes live-blink {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+
+.animate-fade-up {
+  animation: fade-up 0.35s ease-out both;
+}
+
+.animate-live {
+  animation: live-blink 2s ease-in-out infinite;
+}
+
+/* Respect the OS setting: stop moving, keep everything legible. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* The window is minimised/hidden (tray-only): freeze every animation rather
+ * than spend CPU on frames nobody can see. Set by useHomeStatus via the
+ * standard Page Visibility API - not a timer. */
+:root[data-window-hidden='true'] *,
+:root[data-window-hidden='true'] *::before,
+:root[data-window-hidden='true'] *::after {
+  animation-play-state: paused !important;
+}
+
+@layer components {
+  .input {
+    @apply rounded-lg border border-white/10 bg-white/[0.04] px-3 py-2 text-sm text-slate-100
+      placeholder:text-slate-500 outline-none transition-colors focus:border-cyan-400/50
+      focus:bg-white/[0.06];
+  }
+  .btn-primary {
+    @apply inline-flex items-center gap-1.5 rounded-lg bg-cyan-400/90 px-3.5 py-2 text-sm
+      font-medium text-slate-950 transition-all hover:bg-cyan-300
+      hover:shadow-[0_0_20px_-4px_rgba(34,211,238,0.6)];
+  }
+  .btn-secondary {
+    @apply inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.04]
+      px-3.5 py-2 text-sm font-medium text-slate-200 transition-colors hover:bg-white/[0.08]
+      hover:border-white/20;
+  }
+  /* Status pill: one class, colour chosen by the caller's text/bg utilities. */
+  .badge {
+    @apply inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px]
+      font-medium tracking-wide;
+  }
+}

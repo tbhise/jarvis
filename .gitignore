@@ -1,0 +1,34 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+
+# Tooling
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Runtime output
+logs/*.log
+logs/*.log.*
+data/*.db
+data/*.db-wal
+data/*.db-shm
+
+# Dashboard (Phase 2C)
+dashboard/node_modules/
+dashboard/dist/
+
+# Local overrides - keep machine specific paths out of version control
+config/settings.local.yaml
+config/commands.local.yaml
+
+# Editors / OS
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
