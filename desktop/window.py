@@ -41,6 +41,41 @@ MIN_HEIGHT = 640
 _DEFAULT_WIDTH = 1360
 _DEFAULT_HEIGHT = 860
 
+#: The floating overlay's footprint, and how it is anchored.  Bottom right,
+#: where Windows puts its own notifications - an ambient status toast rather
+#: than something that lands in the middle of whatever you are reading.
+_OVERLAY_WIDTH = 400
+_OVERLAY_HEIGHT = 120
+_OVERLAY_MARGIN = 24
+#: Clearance for the taskbar, which the screen size does not account for.
+_TASKBAR_ALLOWANCE = 56
+
+
+def _bottom_right(width: int, height: int) -> tuple[int, int] | None:
+    """Top-left coordinates that place a *width* x *height* window in the
+    primary screen's bottom right corner, or ``None`` if the screen list is
+    unavailable (in which case pywebview centres the window as before).
+
+    The primary screen is the one whose origin is (0, 0); ``webview.screens``
+    is ordered by the OS, not by primacy, so a multi-monitor setup would
+    otherwise put the overlay on whichever display happened to be first.
+    """
+    try:
+        screens = webview.screens
+    except Exception:  # pragma: no cover - platform/backend dependent
+        _LOGGER.debug("Could not read screen list", exc_info=True)
+        return None
+    if not screens:
+        return None
+
+    primary = next(
+        (s for s in screens if getattr(s, "x", 0) == 0 and getattr(s, "y", 0) == 0),
+        screens[0],
+    )
+    x = getattr(primary, "x", 0) + primary.width - width - _OVERLAY_MARGIN
+    y = getattr(primary, "y", 0) + primary.height - height - _TASKBAR_ALLOWANCE
+    return int(x), int(y)
+
 
 @dataclass(frozen=True, slots=True)
 class WindowGeometry:
@@ -163,7 +198,13 @@ def create_dashboard_window(
     return window
 
 
-def create_overlay_window(url: str, *, title: str = f"{PRODUCT_NAME} overlay") -> Any:
+def create_overlay_window(
+    url: str,
+    *,
+    title: str = f"{PRODUCT_NAME} overlay",
+    hide_on_close: Callable[[], bool] | None = None,
+    js_api: Any = None,
+) -> Any:
     """The floating voice overlay: a small, frameless, always-on-top window.
 
     A second window rather than a mode of the dashboard window - it needs to
@@ -179,16 +220,23 @@ def create_overlay_window(url: str, *, title: str = f"{PRODUCT_NAME} overlay") -
     keep it off screen while idle; the page's own fade logic underneath is a
     second layer, not the only one.
 
+    Anchored to the primary screen's bottom right corner rather than
+    centred, so it behaves like a system notification instead of landing on
+    top of whatever is being read.
+
     True OS-level click-through (letting clicks pass to whatever is behind
     it even while content is drawn) is not something pywebview exposes on
     Windows either; the overlay stays out of the way by being small,
     undraggable and only shown around an actual turn instead.
     """
-    return webview.create_window(
+    position = _bottom_right(_OVERLAY_WIDTH, _OVERLAY_HEIGHT)
+    extra = {"x": position[0], "y": position[1]} if position else {}
+
+    window = webview.create_window(
         title,
         url,
-        width=400,
-        height=120,
+        width=_OVERLAY_WIDTH,
+        height=_OVERLAY_HEIGHT,
         frameless=True,
         easy_drag=False,
         on_top=True,
@@ -198,7 +246,28 @@ def create_overlay_window(url: str, *, title: str = f"{PRODUCT_NAME} overlay") -
         background_color="#070B16",
         resizable=False,
         hidden=True,
+        # Lets the page dismiss itself (click / Escape) via
+        # window.pywebview.api.dismiss().
+        js_api=js_api,
+        **extra,
     )
+
+    def _on_closing() -> bool:
+        # There is no close button (frameless), but the window can still
+        # receive a close - Alt+F4 while it happens to hold focus, or a
+        # "close window" from a task switcher. Without this it would be
+        # destroyed for good, and every later show() would fail: Friday
+        # would silently stop showing the overlay until restarted.
+        # Hiding instead is both harmless and self-healing, since the next
+        # turn shows it again.
+        if hide_on_close is not None and not hide_on_close():
+            return True  # shutting down: let it go
+        _LOGGER.debug("Overlay close intercepted; hiding instead")
+        window.hide()
+        return False  # cancel the destroy
+
+    window.events.closing += _on_closing
+    return window
 
 
 def show_about(window: Any, assistant_name: str = PRODUCT_NAME) -> None:

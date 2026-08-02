@@ -127,6 +127,12 @@ class Assistant:
         #: Whisper is not streaming - this is set once per turn, the moment
         #: transcription completes, never word by word.
         self._last_transcript = ""
+        #: Monotonic time the assistant was last addressed - wake word, or a
+        #: conversation-mode follow-up. 0.0 before the first one. Read by the
+        #: desktop shell to decide when to surface the floating overlay, so
+        #: it appears because the user called Friday rather than whenever
+        #: some background turn happens to run.
+        self._addressed_at = 0.0
 
     # -- lifecycle ----------------------------------------------------------
 
@@ -178,6 +184,29 @@ class Assistant:
         to stream while the user is still speaking.
         """
         return self._last_transcript
+
+    @property
+    def addressed_at(self) -> float:
+        """Monotonic time Friday was last addressed; ``0.0`` if never.
+
+        Identifies one wake, so the desktop shell can tell a fresh summons
+        from the one it is already showing (and scope a manual dismissal to
+        the current turn rather than forever).
+        """
+        return self._addressed_at
+
+    @property
+    def seconds_since_addressed(self) -> float:
+        """Seconds since the wake word (or a conversation follow-up) was heard.
+
+        ``inf`` before Friday has been addressed at all. The desktop shell
+        gates the floating overlay on this: ``AssistantState.LISTENING``
+        cannot serve that purpose because it covers passively waiting for
+        the wake word too, which is most of the time.
+        """
+        if not self._addressed_at:
+            return float("inf")
+        return time.monotonic() - self._addressed_at
 
     @property
     def state(self) -> AssistantState:
@@ -324,6 +353,7 @@ class Assistant:
         match = self._wake_word.detect(transcript.text)
         if match:
             _LOGGER.info("Wake word detected: %r", match.wake_word or "(implicit)")
+            self._addressed_at = time.monotonic()
             # The cue is played here only for text-matched wake words, where
             # `listen()` returns as soon as a phrase is transcribed. The
             # openWakeWord gate plays it itself at detection time instead
@@ -338,6 +368,9 @@ class Assistant:
             # conversation window closes.
             command = normalize_text(transcript.text)
             _LOGGER.info("Conversation follow-up: %r", command)
+            # Still an utterance aimed at us, so it counts as being
+            # addressed - otherwise the overlay would vanish mid-conversation.
+            self._addressed_at = time.monotonic()
         else:
             _LOGGER.debug("No wake word in %r, ignoring", transcript.text)
             self._status.ignored(transcript.text)

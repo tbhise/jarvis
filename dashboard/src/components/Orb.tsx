@@ -112,6 +112,15 @@ const BAR_WEIGHTS = Array.from(
   (_, i) => 0.55 + 0.45 * Math.abs(Math.sin(i * 1.7)),
 )
 
+/** The waveform drawn across the orb's core while listening. Weighted so the
+ *  middle bars run tallest, which is how a voice trace actually looks. */
+const CORE_BAR_COUNT = 13
+const CORE_BARS: number[] = Array.from({ length: CORE_BAR_COUNT }, (_, i) => {
+  const half = (CORE_BAR_COUNT - 1) / 2
+  const centre = 1 - Math.abs(i - half) / half
+  return 0.35 + 0.65 * centre * (0.7 + 0.3 * Math.abs(Math.sin(i * 2.3)))
+})
+
 /**
  * The AI presence indicator.
  *
@@ -191,6 +200,19 @@ export function Orb({
           )
         })}
 
+      {/* Wide outer aura - only on the large hero orb, where there is room
+          for it to read as light rather than as a fuzzy edge. */}
+      {ambient && current !== 'offline' && (
+        <div
+          className="absolute -inset-[18%] rounded-full blur-2xl"
+          style={{
+            background: style.glow,
+            animation: 'aura-swell 5.5s ease-in-out infinite',
+            opacity: 0.5,
+          }}
+        />
+      )}
+
       {/* Outer bloom. */}
       <div
         className="absolute inset-0 rounded-full blur-xl"
@@ -229,6 +251,37 @@ export function Orb({
           animation: isSpeaking ? 'orb-pulse 0.7s ease-in-out infinite' : style.breathe,
         }}
       />
+
+      {/* Listening, large orb only: a linear waveform across the core, the
+          way a voice assistant shows it is hearing you. Same live amplitude
+          as the outer ring - two readouts of one real signal, never a
+          decorative animation pretending to be audio. */}
+      {/* No `overflow-hidden` here: an overflow-clipping, radius-clipping box
+          among these blurred sibling layers made WebView2 drop the orb's
+          composited layers entirely (rim, bloom and core all vanished). The
+          bars are sized to stay inside the core anyway, so the clip was only
+          ever belt-and-braces. */}
+      {isListening && ambient && (
+        <div className="absolute inset-0 flex items-center justify-center gap-[2.5px]">
+          {CORE_BARS.map((weight, i) => (
+            <span
+              key={i}
+              className="w-[2.5px] rounded-full bg-slate-900/70"
+              style={
+                hasLiveLevel
+                  ? {
+                      height: `${Math.min(46, 5 + (level as number) * weight * 90)}%`,
+                      transition: 'height 90ms linear',
+                    }
+                  : {
+                      height: `${8 + weight * 22}%`,
+                      animation: `wave-bar ${0.55 + (i % 5) * 0.11}s ease-in-out ${i * 0.05}s infinite`,
+                    }
+              }
+            />
+          ))}
+        </div>
+      )}
 
       {/* Soft particles. */}
       {ambient &&

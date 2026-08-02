@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from 'react'
-import { CheckCircle2, XCircle } from 'lucide-react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { CheckCircle2, X, XCircle } from 'lucide-react'
 import { useHomeStatus } from '../hooks/useHomeStatus'
 import { useMicLevel } from '../hooks/useMicLevel'
 import { Orb, type OrbState } from '../components/Orb'
@@ -33,8 +33,31 @@ const CAPTIONS: Record<string, string> = {
  * transparent/opacity-0 still paints a rectangle over the desktop. This just
  * renders whatever should be inside it while it is up.
  */
+/** The host bridge pywebview injects (`OverlayBridge` in desktop/app.py).
+ *  Absent when the page is opened in a plain browser. */
+declare global {
+  interface Window {
+    pywebview?: { api?: { dismiss?: () => void } }
+  }
+}
+
 export function Overlay() {
   const { status, reachable } = useHomeStatus()
+
+  // Dismissal is the host's call, not the page's: the window has to be
+  // hidden at the OS level (a transparent WebView2 window still paints),
+  // and the host also has to know not to re-show it for this turn.
+  const dismiss = useCallback(() => {
+    window.pywebview?.api?.dismiss?.()
+  }, [])
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') dismiss()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [dismiss])
 
   // Its own document (a separate pywebview window), so this cannot affect
   // the dashboard window - only this one, where index.css's app-wide dark
@@ -86,7 +109,25 @@ export function Overlay() {
     // h/w-full (not h-screen): the window is sized to the overlay already,
     // so the panel should fill it edge to edge rather than sit in a corner
     // of a larger viewport.
-    <div className="flex h-full min-h-full w-full items-center gap-4 overflow-hidden bg-(--bg-base) px-5">
+    <div
+      // Clicking anywhere dismisses; the button is the discoverable version
+      // of the same thing, and Escape is handled above.
+      onClick={dismiss}
+      title="Dismiss (Esc)"
+      className="group relative flex h-full min-h-full w-full cursor-pointer items-center gap-4 overflow-hidden bg-(--bg-base) px-5"
+    >
+      <button
+        type="button"
+        aria-label="Dismiss"
+        onClick={(e) => {
+          e.stopPropagation()
+          dismiss()
+        }}
+        className="absolute right-2 top-2 rounded-md p-1 text-slate-600 opacity-0 transition-opacity hover:bg-white/5 hover:text-slate-200 group-hover:opacity-100"
+      >
+        <X size={13} />
+      </button>
+
       {showResult ? (
         <Result success={last!.success} message={last!.detail || last!.command} />
       ) : (

@@ -55,6 +55,11 @@ _TRAY_ERROR_BADGE_SECONDS = 4.0
 #: success tick or the failure reason is readable before it disappears.
 _OVERLAY_LINGER_SECONDS = 3.0
 
+#: How long after the wake word the overlay stays up waiting for the command.
+#: Roughly the listen timeout, so a wake word with nothing after it clears
+#: the screen at about the moment Friday stops waiting for one.
+_OVERLAY_WAKE_SECONDS = 8.0
+
 #: Grace period after a tray Exit before the process is ended the hard way.
 #: Long enough for an orderly window-loop teardown, short enough that a
 #: user watching Task Manager never sees a leftover process.
@@ -113,7 +118,36 @@ def _start_assistant(state: AppState) -> None:
     threading.Thread(target=_loop, daemon=True, name="assistant").start()
 
 
-def _start_state_sync(state: AppState, tray: TrayApp, overlay: Any = None) -> None:
+class OverlayBridge:
+    """The overlay page's ``window.pywebview.api``.
+
+    One method, callable from the page when the user clicks it or presses
+    Escape. Dismissal is scoped to the *current* wake: the overlay stays
+    down for the rest of this turn, and the next wake word brings it back -
+    dismissing once should not silently disable it forever.
+    """
+
+    def __init__(self) -> None:
+        self._dismissed_wake: float | None = None
+
+    def dismiss(self, wake: float | None = None) -> None:
+        # Called from the webview's JS thread.
+        self._dismissed_wake = wake if wake is not None else -1.0
+        _LOGGER.debug("Overlay dismissed by the user")
+
+    def reset(self) -> None:
+        self._dismissed_wake = None
+
+    def dismissed_for(self, wake: float) -> bool:
+        return self._dismissed_wake is not None
+
+
+def _start_state_sync(
+    state: AppState,
+    tray: TrayApp,
+    overlay: Any = None,
+    overlay_api: OverlayBridge | None = None,
+) -> None:
     """Keep the tray glyph - and the floating overlay's visibility - in step
     with the assistant's live state.
 
@@ -128,9 +162,12 @@ def _start_state_sync(state: AppState, tray: TrayApp, overlay: Any = None) -> No
     """
     from core.models import AssistantState
 
-    #: States worth surfacing the overlay for. `listening` alone is not one:
-    #: it also covers passively waiting for the wake word, which would leave
-    #: the overlay up permanently.
+    overlay_api = overlay_api or OverlayBridge()
+
+    #: States worth keeping the overlay up for once it has been summoned.
+    #: `listening` is not one: it also covers passively waiting for the wake
+    #: word, which would leave the overlay up permanently. Appearing is
+    #: driven by the wake word instead - see `seconds_since_addressed`.
     active_states = {
         AssistantState.THINKING.value,
         AssistantState.EXECUTING.value,
@@ -143,37 +180,78 @@ def _start_state_sync(state: AppState, tray: TrayApp, overlay: Any = None) -> No
         # Keeps the overlay up briefly after a turn ends, so the result
         # (checkmark or failure reason) is readable before it disappears.
         linger_until = 0.0
-        while True:
-            try:
-                assistant = state.assistant
-                current = assistant.state.value if assistant else AssistantState.OFFLINE.value
+        # The wake this overlay appearance belongs to, and whether that turn
+        # has actually started running yet.
+        wake_seen = 0.0
+        turn_started = False
 
-                error = False
+        while True:
+            assistant = state.assistant
+            current = (
+                assistant.state.value if assistant else AssistantState.OFFLINE.value
+            )
+
+            # Deliberately three independent try blocks, not one: a failure
+            # reading history or drawing the tray glyph must never skip the
+            # overlay update below, or the overlay stays on screen forever.
+            error = False
+            try:
                 recent = state.history.recent(1)
                 if recent and not recent[0].success:
-                    try:
-                        age = (
-                            datetime.now(UTC) - datetime.fromisoformat(recent[0].time)
-                        ).total_seconds()
-                        error = age < _TRAY_ERROR_BADGE_SECONDS
-                    except ValueError:
-                        pass
+                    stamp = datetime.fromisoformat(recent[0].time)
+                    if stamp.tzinfo is None:
+                        stamp = stamp.replace(tzinfo=UTC)
+                    age = (datetime.now(UTC) - stamp).total_seconds()
+                    error = age < _TRAY_ERROR_BADGE_SECONDS
+            except Exception:
+                _LOGGER.debug("Could not read recent history", exc_info=True)
 
+            try:
                 tray.set_state(current, frame=frame, error=error)
                 frame += 1
+            except Exception:
+                _LOGGER.debug("Tray update failed", exc_info=True)
 
+            try:
                 if overlay is not None:
                     now = time.monotonic()
+                    addressed_at = assistant.addressed_at if assistant else 0.0
+
+                    # A new wake starts a fresh appearance, clearing both the
+                    # previous turn's state and any manual dismissal.
+                    if addressed_at and addressed_at != wake_seen:
+                        wake_seen = addressed_at
+                        turn_started = False
+                        overlay_api.reset()
+
+                    waiting_for_command = (
+                        assistant is not None
+                        and not turn_started
+                        and assistant.seconds_since_addressed < _OVERLAY_WAKE_SECONDS
+                    )
                     if current in active_states:
+                        # Once the turn is running, only the turn holds the
+                        # overlay open - otherwise the wake window would keep
+                        # pushing the linger back and a 2s command would stay
+                        # up for the full wake window plus the linger.
+                        turn_started = True
+
+                    if waiting_for_command or current in active_states:
                         linger_until = now + _OVERLAY_LINGER_SECONDS
-                    # The dashboard already shows this same state on its Home
-                    # page; two copies of it on screen is just noise.
-                    want = now < linger_until and not state.dashboard_visible
+
+                    want = (
+                        now < linger_until
+                        # The dashboard already shows this same state on its
+                        # Home page; two copies of it is just noise.
+                        and not state.dashboard_visible
+                        and not overlay_api.dismissed_for(wake_seen)
+                    )
                     if want != overlay_shown:
                         (overlay.show if want else overlay.hide)()
                         overlay_shown = want
             except Exception:
-                _LOGGER.debug("State sync tick failed", exc_info=True)
+                _LOGGER.debug("Overlay update failed", exc_info=True)
+
             time.sleep(_TRAY_POLL_SECONDS)
 
     threading.Thread(target=_loop, daemon=True, name="state-sync").start()
@@ -334,7 +412,12 @@ def _run_window_or_tray(
         # Independent of the dashboard window - floats above other apps
         # whether or not the dashboard itself is open. Starts hidden and is
         # shown/hidden as a real window by _start_state_sync.
-        overlay = create_overlay_window(f"{dashboard_url}#/overlay")
+        overlay_api = OverlayBridge()
+        overlay = create_overlay_window(
+            f"{dashboard_url}#/overlay",
+            hide_on_close=lambda: not shutting_down.is_set(),
+            js_api=overlay_api,
+        )
         callbacks = TrayCallbacks(
             on_open_dashboard=lambda: open_dashboard(window),
             on_reload=reload_config,
@@ -343,7 +426,7 @@ def _run_window_or_tray(
         )
         tray = TrayApp(title=PRODUCT_NAME, callbacks=callbacks)
         tray.run_in_background()
-        _start_state_sync(state, tray, overlay)
+        _start_state_sync(state, tray, overlay, overlay_api)
         # private_mode=False: pywebview defaults to an ephemeral WebView2
         # profile, so granted permissions (microphone, for the Home page's
         # level meter) and site data never survive a restart otherwise.

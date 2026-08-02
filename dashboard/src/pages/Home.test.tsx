@@ -84,35 +84,34 @@ afterEach(() => {
 })
 
 describe('Home', () => {
-  it('greets with the assistant name and reports it online', async () => {
+  it('names the assistant and shows its live state as the hero', async () => {
     mockApi()
     render(<Home />)
 
-    expect(await screen.findByText(/Friday is online/)).toBeInTheDocument()
+    // "<name> is" / "Listening" - the hero's two-part heading.
+    expect((await screen.findAllByText(/Friday is/)).length).toBeGreaterThan(0)
+    expect((await screen.findAllByText('Listening')).length).toBeGreaterThan(0)
     expect(await screen.findByLabelText('Assistant listening')).toBeInTheDocument()
   })
 
-  it('shows the engines in the status cards', async () => {
+  it('shows the engines in the hero chips and the AI status panel', async () => {
     mockApi()
     render(<Home />)
 
-    expect(await screen.findByText('piper')).toBeInTheDocument()
-    expect(await screen.findByText('Whisper')).toBeInTheDocument()
-    // Also appears as the Planner row of the system status panel.
+    // Each appears twice: once as a hero chip, once as an AI-status row.
+    expect((await screen.findAllByText('piper')).length).toBeGreaterThan(0)
+    expect((await screen.findAllByText('Whisper')).length).toBeGreaterThan(0)
     expect((await screen.findAllByText('Rule Planner')).length).toBeGreaterThan(0)
   })
 
-  it('renders live CPU and memory as circular gauges', async () => {
+  it('exposes the AI status rows as buttons rather than duplicate links', async () => {
     mockApi()
     render(<Home />)
 
-    // The percentages are unique to the gauges; the labels are not ("Memory"
-    // is also a system status row).
-    expect(await screen.findByText('8%')).toBeInTheDocument()
-    expect(await screen.findByText('28%')).toBeInTheDocument()
-    expect(await screen.findByText('CPU')).toBeInTheDocument()
-    expect(await screen.findByText('load')).toBeInTheDocument()
-    expect(await screen.findByText('in use')).toBeInTheDocument()
+    // The sidebar owns the links to these destinations; duplicating them as
+    // links here would make "Memory" ambiguous by role.
+    expect(await screen.findByRole('button', { name: /Voice Engine/ })).toBeInTheDocument()
+    expect(await screen.findByRole('button', { name: /Speech To Text/ })).toBeInTheDocument()
   })
 
   it('shows a dash rather than a fake zero when usage is unknown', async () => {
@@ -170,7 +169,7 @@ describe('Home', () => {
     expect(
       await screen.findByLabelText('Assistant in conversation mode'),
     ).toBeInTheDocument()
-    expect(await screen.findByText(/Conversation mode/)).toBeInTheDocument()
+    expect((await screen.findAllByText(/Conversation mode/)).length).toBeGreaterThan(0)
   })
 
   it('lets a more specific state win over conversation mode', async () => {
@@ -184,7 +183,7 @@ describe('Home', () => {
   it('hides the conversation-mode badge when inactive', async () => {
     mockApi()
     render(<Home />)
-    await screen.findByText(/Friday is online/)
+    await screen.findByLabelText('Assistant listening')
     expect(screen.queryByText(/Conversation mode/)).not.toBeInTheDocument()
   })
 
@@ -244,6 +243,6 @@ describe('Home', () => {
     mockApi(HOME, { healthy: true })
     render(<Home />)
 
-    expect(await screen.findByText(/Friday is online/)).toBeInTheDocument()
+    expect((await screen.findAllByText(/Friday is/)).length).toBeGreaterThan(0)
   })
 })
