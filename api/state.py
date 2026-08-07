@@ -12,6 +12,7 @@ from core.config_service import ConfigService
 from core.history import CommandHistory, NullCommandHistory
 from core.memory import MemoryService
 from core.reminders import NullReminderStore, ReminderStore
+from core.status import RecordingStatusReporter
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from core.assistant import Assistant
@@ -41,6 +42,11 @@ class AppState:
     #: The floating overlay uses this to stay out of the way when the
     #: dashboard is already showing the same live state.
     dashboard_visible: bool = False
+    #: What the assistant has heard lately and what it decided about each -
+    #: including the utterances it ignored, which reach the user through no
+    #: other path in a windowed app. Written by the voice loop's status
+    #: reporter, published by ``/api/home``.
+    voice_log: RecordingStatusReporter = field(default_factory=RecordingStatusReporter)
 
     def __post_init__(self) -> None:
         if self.memory is None:

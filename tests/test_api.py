@@ -5,6 +5,7 @@ database, through :class:`fastapi.testclient.TestClient`.
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
@@ -15,6 +16,7 @@ from core.config_service import ConfigService
 from core.dispatcher import ExecutionContext
 from core.history import SqliteCommandHistory
 from core.memory import MemoryService
+from core.models import AssistantState
 from core.reminders import SqliteReminderStore
 
 
@@ -240,7 +242,7 @@ def test_home_state_is_offline_with_no_assistant_running(client: TestClient) -> 
     assert client.get("/api/home").json()["state"] == "offline"
 
 
-def _bare_assistant(config, *, transcripts=None):
+def _bare_assistant(config, *, transcripts=None, voice_input=True):
     """An assistant wired just enough to be read through the API.
 
     ``listener=None`` is safe because these tests never run a turn - they
@@ -267,6 +269,7 @@ def _bare_assistant(config, *, transcripts=None):
         ),
         speaker=speaker,
         transcripts=transcripts,
+        voice_input=voice_input,
     )
 
 
@@ -299,6 +302,8 @@ def test_home_exposes_every_field_the_dashboard_reads(client: TestClient) -> Non
         "conversation",
         "transcript",
         "partial",
+        "response",
+        "voice_input",
         "voice_engine",
         "speech_engine",
         "planner",
@@ -308,6 +313,145 @@ def test_home_exposes_every_field_the_dashboard_reads(client: TestClient) -> Non
         "upcoming_reminders",
     ):
         assert field in body, f"/api/home stopped reporting {field!r}"
+
+
+def test_home_reports_text_only_as_running_not_offline(
+    tmp_path: Path, yaml_config_dir: Path
+) -> None:
+    """The whole point of text-only mode: a machine with no microphone must
+    not look broken. `offline` means "there is nothing there to talk to"."""
+    service = ConfigService(
+        db_path=tmp_path / "friday.db", config_dir=yaml_config_dir, root_dir=tmp_path
+    )
+    assistant = _bare_assistant(service.config, voice_input=False)
+    assistant._state = AssistantState.IDLE
+
+    state = AppState(config_service=service)
+    state.assistant = assistant
+    state.assistant_running = True
+
+    body = TestClient(create_app(state)).get("/api/home").json()
+
+    assert body["state"] == "idle"
+    assert body["running"] is True
+    assert body["voice_input"] is False
+
+
+def test_home_reports_voice_input_when_there_is_a_microphone(
+    tmp_path: Path, yaml_config_dir: Path
+) -> None:
+    service = ConfigService(
+        db_path=tmp_path / "friday.db", config_dir=yaml_config_dir, root_dir=tmp_path
+    )
+    state = AppState(config_service=service)
+    state.assistant = _bare_assistant(service.config)
+
+    assert TestClient(create_app(state)).get("/api/home").json()["voice_input"] is True
+
+
+# ---------------------------------------------------------------------------
+# Typed commands
+# ---------------------------------------------------------------------------
+
+
+class _StubAssistant:
+    """Records how `handle_command` was called and returns a canned turn."""
+
+    def __init__(self, turn: Any) -> None:
+        self._turn = turn
+        self.calls: list[tuple[str, bool, bool]] = []
+        self.voice_input = False
+        self.last_transcript = ""
+        self.last_response = ""
+        self.partial_transcript = ""
+        self.in_conversation = False
+        self.state = AssistantState.IDLE
+
+    def handle_command(
+        self, command: str, *, learn: bool = True, speak: bool = True
+    ) -> Any:
+        self.calls.append((command, learn, speak))
+        return self._turn
+
+
+def _turn(**overrides: Any) -> Any:
+    """A Turn as `Assistant._finish` would build one."""
+    from core.assistant import Turn
+    from core.models import ExecutionReport, Intent, Plan
+
+    fields: dict[str, Any] = {
+        "transcript": "open youtube",
+        "intent": Intent(name="open_website"),
+        "plan": Plan.empty("open_website"),
+        "report": ExecutionReport(),
+        "response": "YouTube has been opened.",
+    }
+    return Turn(**{**fields, **overrides})
+
+
+def test_typed_command_needs_a_running_assistant(client: TestClient) -> None:
+    response = client.post("/api/assistant/command", json={"text": "open youtube"})
+
+    assert response.status_code == 503
+    assert "not running" in response.json()["detail"]
+
+
+def test_typed_command_rejects_blank_text(client: TestClient) -> None:
+    assert client.post("/api/assistant/command", json={"text": ""}).status_code == 422
+    assert client.post("/api/assistant/command", json={"text": "   "}).status_code == 422
+
+
+def test_typed_command_runs_the_pipeline_and_reports_the_turn(
+    tmp_path: Path, yaml_config_dir: Path
+) -> None:
+    service = ConfigService(
+        db_path=tmp_path / "friday.db", config_dir=yaml_config_dir, root_dir=tmp_path
+    )
+    stub = _StubAssistant(_turn())
+    state = AppState(config_service=service)
+    state.assistant = stub  # type: ignore[assignment]
+
+    body = (
+        TestClient(create_app(state))
+        .post("/api/assistant/command", json={"text": "  open youtube  "})
+        .json()
+    )
+
+    # Trimmed before it reaches the pipeline, and never spoken or learned from.
+    assert stub.calls == [("open youtube", False, False)]
+    assert body["transcript"] == "open youtube"
+    assert body["intent"] == "open_website"
+    assert body["response"] == "YouTube has been opened."
+
+
+def test_a_failed_typed_command_is_a_result_not_an_error(
+    tmp_path: Path, yaml_config_dir: Path
+) -> None:
+    """A command that ran and failed is data. Only a missing assistant or a
+    structural failure is an HTTP error."""
+    from core.models import Intent, Plan
+
+    service = ConfigService(
+        db_path=tmp_path / "friday.db", config_dir=yaml_config_dir, root_dir=tmp_path
+    )
+    stub = _StubAssistant(
+        _turn(
+            intent=Intent(name="unknown"),
+            plan=Plan.empty("unknown"),
+            response="Sorry, I don't know how to do that yet.",
+        )
+    )
+    state = AppState(config_service=service)
+    state.assistant = stub  # type: ignore[assignment]
+
+    response = TestClient(create_app(state)).post(
+        "/api/assistant/command", json={"text": "do a barrel roll"}
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["understood"] is False
+    assert body["success"] is False
 
 
 def test_home_exposes_the_interim_transcript(tmp_path: Path, yaml_config_dir: Path) -> None:
@@ -548,3 +692,43 @@ def test_home_reports_conversation_mode(tmp_path: Path, yaml_config_dir: Path) -
 
     assistant._open_conversation()
     assert api_client.get("/api/home").json()["conversation"] is True
+
+
+# ---------------------------------------------------------------------------
+# Voice log: what was heard, and what was decided about it
+# ---------------------------------------------------------------------------
+
+
+def test_home_reports_what_was_heard_and_ignored(
+    tmp_path: Path, yaml_config_dir: Path
+) -> None:
+    """A windowed app has no console, so `ignored` reaches the user through no
+    other path - and "heard you, but no wake word" is exactly the thing that
+    looks like "never heard you" when it is not shown."""
+    service = ConfigService(
+        db_path=tmp_path / "friday.db", config_dir=yaml_config_dir, root_dir=tmp_path
+    )
+    state = AppState(config_service=service)
+    state.voice_log.heard("open you tube")
+    state.voice_log.ignored("open you tube")
+
+    body = TestClient(create_app(state)).get("/api/home").json()
+
+    assert [(e["kind"], e["text"]) for e in body["voice_log"]] == [
+        ("heard", "open you tube"),
+        ("ignored", "open you tube"),
+    ]
+
+
+def test_the_voice_log_is_bounded(tmp_path: Path, yaml_config_dir: Path) -> None:
+    """It is polled every 700ms and lives forever; it must not grow forever."""
+    from core.status import RecordingStatusReporter
+
+    reporter = RecordingStatusReporter(limit=3)
+    for index in range(10):
+        reporter.heard(f"utterance {index}")
+
+    events = reporter.recent()
+
+    assert len(events) == 3
+    assert events[-1].text == "utterance 9", "newest last"

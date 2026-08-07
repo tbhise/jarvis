@@ -95,11 +95,34 @@ def test_always_active_detector_rejects_silence() -> None:
     ("engine", "expected"),
     [
         ("text", TextWakeWordDetector),
-        ("always_on", AlwaysActiveDetector),
-        ("openwakeword", AlwaysActiveDetector),
+        # The audio-gated engines get a detector that cannot reject anything
+        # but still strips a spoken wake word - see create_wake_word_detector.
+        ("always_on", TextWakeWordDetector),
+        ("openwakeword", TextWakeWordDetector),
     ],
 )
 def test_factory(engine: str, expected: type) -> None:
     detector = create_wake_word_detector(WakeWordSettings(words=("jarvis",), engine=engine))
     assert isinstance(detector, expected)
     assert isinstance(detector, WakeWordDetector)
+
+
+@pytest.mark.parametrize("engine", ["always_on", "openwakeword"])
+def test_audio_gated_engines_accept_everything(engine: str) -> None:
+    """The gate already decided; the words themselves must never be rejected."""
+    detector = create_wake_word_detector(WakeWordSettings(words=("jarvis",), engine=engine))
+
+    match = detector.detect("open downloads")
+
+    assert match.detected
+    assert match.command == "open downloads"
+
+
+@pytest.mark.parametrize("engine", ["always_on", "openwakeword"])
+def test_audio_gated_engines_still_strip_a_spoken_wake_word(engine: str) -> None:
+    """People say "Jarvis open downloads" in one breath and the gate hands the
+    whole phrase over; the parser must not have to cope with the name."""
+    detector = create_wake_word_detector(WakeWordSettings(words=("jarvis",), engine=engine))
+
+    assert detector.detect("jarvis open downloads").command == "open downloads"
+    assert detector.detect("hey jarvis open downloads").command == "open downloads"

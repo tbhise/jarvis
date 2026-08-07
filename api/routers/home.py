@@ -7,7 +7,7 @@ from fastapi import APIRouter
 
 from api.routers.history import _out as history_out
 from api.routers.reminders import _out as reminder_out
-from api.schemas import HomeStatusOut
+from api.schemas import HomeStatusOut, VoiceEventOut
 from api.state import AppState
 from core.models import AssistantState
 
@@ -39,6 +39,10 @@ def build_home_router(state: AppState) -> APIRouter:
             state=assistant_state.value,
             transcript=state.assistant.last_transcript if state.assistant else "",
             partial=state.assistant.partial_transcript if state.assistant else "",
+            response=state.assistant.last_response if state.assistant else "",
+            # No assistant means nothing can be heard *or* typed, so False is
+            # the honest answer either way.
+            voice_input=bool(state.assistant and state.assistant.voice_input),
             conversation=bool(state.assistant and state.assistant.in_conversation),
             voice_engine=config.tts.engine,
             speech_engine=speech_engine,
@@ -49,6 +53,10 @@ def build_home_router(state: AppState) -> APIRouter:
             cpu_percent=psutil.cpu_percent(interval=None),
             ram_percent=psutil.virtual_memory().percent,
             recent_commands=[history_out(e) for e in state.history.recent(5)],
+            voice_log=[
+                VoiceEventOut(kind=event.kind, text=event.text, time=event.at.isoformat())
+                for event in state.voice_log.recent()
+            ],
             upcoming_reminders=[reminder_out(r) for r in upcoming],
             dashboard_visible=state.dashboard_visible,
         )

@@ -280,3 +280,323 @@ def test_close_leaves_background_processes_running(
     assistant, _, listener = harness()
     assistant.close()
     assert listener.stopped and speaker.closed
+
+
+# ---------------------------------------------------------------------------
+# Typed commands: the same pipeline, driven from somewhere other than a mic
+# ---------------------------------------------------------------------------
+
+
+class _RecordingLearner:
+    """A learning recorder that only remembers it was asked."""
+
+    def __init__(self) -> None:
+        self.targets: list[str] = []
+        self.commands: list[str] = []
+
+    def try_learn_target(self, spoken: str):
+        self.targets.append(spoken)
+        return None
+
+    def try_learn_command(self, command: str):
+        self.commands.append(command)
+        return None
+
+
+def test_the_turn_carries_what_was_said(harness, speaker: RecordingSpeaker) -> None:
+    """The reply used to be composed and thrown away; an HTTP caller needs it."""
+    assistant, _, _ = harness()
+
+    turn = assistant.handle_command("open downloads")
+
+    assert turn.response == speaker.last
+    assert turn.response, "a completed turn always says something"
+
+
+def test_speak_false_returns_the_reply_without_saying_it(
+    harness, speaker: RecordingSpeaker
+) -> None:
+    """Typing a command should not make the machine talk - but the words are
+    still composed, recorded and returned."""
+    assistant, _, _ = harness()
+
+    turn = assistant.handle_command("open downloads", speak=False)
+
+    assert speaker.said == []
+    assert turn.response
+    assert assistant.last_response == turn.response
+
+
+def test_speak_false_still_executes_the_plan(harness) -> None:
+    assistant, dispatcher, _ = harness()
+
+    assistant.handle_command("open downloads", speak=False)
+
+    assert dispatcher.action_types == [ActionType.OPEN_FOLDER]
+
+
+def test_learn_false_never_asks_what_something_means(
+    config: AppConfig, speaker: RecordingSpeaker
+) -> None:
+    """The ask-back listens on the microphone, which only the loop thread
+    owns - so the typed path must not be able to reach it."""
+    learner = _RecordingLearner()
+    dispatcher = RecordingDispatcher(speaker)
+    context = ExecutionContext(config=config, speaker=speaker)
+    assistant = Assistant(
+        config,
+        listener=ScriptedListener(),
+        wake_word=TextWakeWordDetector(config.wake_word),
+        parser=create_parser(config),
+        planner=RuleBasedPlanner(config),
+        engine=ExecutionEngine(
+            dispatcher, context, confirmations=AutoApproveConfirmation()
+        ),
+        speaker=speaker,
+        feedback=TemplateFeedbackComposer(config),
+        learning=learner,
+    )
+
+    turn = assistant.handle_command("open zzznosuchthing", learn=False)
+
+    assert learner.targets == [] and learner.commands == []
+    assert not turn.plan, "an unknown target still produces no plan"
+
+    # ...and the default is unchanged: voice turns still learn.
+    assistant.handle_command("open zzznosuchthing")
+    assert learner.targets or learner.commands
+
+
+def test_repeat_last_still_works_while_the_turn_lock_is_held(
+    config: AppConfig, speaker: RecordingSpeaker
+) -> None:
+    """`_repeat_last` re-enters `handle_command`, which already holds the turn
+    lock. With a plain Lock instead of an RLock this deadlocks - the test
+    would hang rather than fail, so it is worth naming explicitly."""
+    import threading
+
+    from core.history import InMemoryCommandHistory
+
+    dispatcher = RecordingDispatcher(speaker)
+    context = ExecutionContext(config=config, speaker=speaker)
+    assistant = Assistant(
+        config,
+        listener=ScriptedListener(),
+        wake_word=TextWakeWordDetector(config.wake_word),
+        parser=create_parser(config),
+        planner=RuleBasedPlanner(config),
+        engine=ExecutionEngine(
+            dispatcher, context, confirmations=AutoApproveConfirmation()
+        ),
+        speaker=speaker,
+        feedback=TemplateFeedbackComposer(config),
+        history=InMemoryCommandHistory(),
+    )
+    assistant.handle_command("open downloads")
+    dispatcher.calls.clear()
+
+    done = threading.Event()
+
+    def repeat() -> None:
+        assistant.handle_command("repeat last command")
+        done.set()
+
+    threading.Thread(target=repeat, daemon=True).start()
+
+    assert done.wait(timeout=10), "re-entering handle_command deadlocked"
+    assert dispatcher.action_types == [ActionType.OPEN_FOLDER]
+
+
+def test_two_threads_never_run_a_turn_at_the_same_time(
+    config: AppConfig, speaker: RecordingSpeaker
+) -> None:
+    """A typed command arrives on the API thread while the loop thread may be
+    mid-turn. Both drive the speaker and the execution engine, so they must
+    take it in turns."""
+    import threading
+    import time
+
+    overlaps: list[str] = []
+    in_flight = threading.Lock()
+
+    class _SlowDispatcher(RecordingDispatcher):
+        def _record(self, action: Action, context: ExecutionContext) -> ActionResult:
+            if not in_flight.acquire(blocking=False):
+                overlaps.append(action.description)
+            else:
+                # Wide enough that unsynchronised threads would collide.
+                time.sleep(0.05)
+                in_flight.release()
+            return super()._record(action, context)
+
+    dispatcher = _SlowDispatcher(speaker)
+    context = ExecutionContext(config=config, speaker=speaker)
+    assistant = Assistant(
+        config,
+        listener=ScriptedListener(),
+        wake_word=TextWakeWordDetector(config.wake_word),
+        parser=create_parser(config),
+        planner=RuleBasedPlanner(config),
+        engine=ExecutionEngine(
+            dispatcher, context, confirmations=AutoApproveConfirmation()
+        ),
+        speaker=speaker,
+        feedback=TemplateFeedbackComposer(config),
+    )
+
+    threads = [
+        threading.Thread(target=assistant.handle_command, args=("open downloads",))
+        for _ in range(4)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=15)
+
+    assert not any(t.is_alive() for t in threads), "a turn never finished"
+    assert overlaps == [], f"turns overlapped: {overlaps}"
+    assert len(dispatcher.calls) == 4
+
+
+def _speaking_assistant(config: AppConfig, speaker: RecordingSpeaker):
+    """An assistant whose SPEAK actions go through the real handler.
+
+    The shared harness registers its own recording handler for every action
+    type, which talks to the speaker directly - that would hide whether the
+    *context* speaker was muted, which is the thing under test here.
+    """
+    from actions.speech import speak as speak_handler
+
+    class _TalkingPlanner:
+        """Plans a single SPEAK action - a plan that answers for itself."""
+
+        def plan(self, intent: Intent) -> Plan:
+            return Plan.of(
+                [Action(ActionType.SPEAK, {"text": "planned by a model"}, "speak")],
+                intent=intent.name,
+                source="llm",
+            )
+
+    dispatcher = Dispatcher()
+    dispatcher.register(ActionType.SPEAK, speak_handler)
+    context = ExecutionContext(config=config, speaker=speaker)
+    return Assistant(
+        config,
+        listener=ScriptedListener(),
+        wake_word=TextWakeWordDetector(config.wake_word),
+        parser=create_parser(config),
+        planner=_TalkingPlanner(),
+        engine=ExecutionEngine(
+            dispatcher, context, confirmations=AutoApproveConfirmation()
+        ),
+        speaker=speaker,
+        feedback=TemplateFeedbackComposer(config),
+    )
+
+
+def test_speak_false_also_silences_the_plans_own_speech(
+    config: AppConfig, speaker: RecordingSpeaker
+) -> None:
+    """A conversational plan answers through a SPEAK action rather than the
+    `_finish` funnel, so muting the funnel alone is not enough."""
+    assistant = _speaking_assistant(config, speaker)
+
+    assistant.handle_command("anything", speak=False)
+
+    assert speaker.said == [], "a typed command must not make the machine talk"
+
+
+def test_a_conversational_answer_comes_back_as_the_response(
+    config: AppConfig, speaker: RecordingSpeaker
+) -> None:
+    """The feedback composer returns "" for a plan that answers itself, so the
+    reply has to be recovered from what the plan said - otherwise a typed
+    question gets an empty answer."""
+    assistant = _speaking_assistant(config, speaker)
+
+    turn = assistant.handle_command("anything", speak=False)
+
+    assert turn.plan.is_conversational
+    assert turn.response == "planned by a model"
+
+
+def test_the_speaker_is_restored_after_a_silent_turn(
+    config: AppConfig, speaker: RecordingSpeaker
+) -> None:
+    """The mute is scoped to one turn; the next spoken turn must be audible."""
+    assistant = _speaking_assistant(config, speaker)
+
+    assistant.handle_command("anything", speak=False)
+    assistant.handle_command("anything")
+
+    assert speaker.said == ["planned by a model"]
+
+
+# ---------------------------------------------------------------------------
+# Not being heard: the failure modes that used to be silent
+# ---------------------------------------------------------------------------
+
+
+def _assistant_hearing(
+    config: AppConfig,
+    speaker: RecordingSpeaker,
+    *utterances: str,
+    wake_cue_is_external: bool = False,
+) -> Assistant:
+    """Like the `harness` fixture, but lets the audio-gate flag be set."""
+    context = ExecutionContext(config=config, speaker=speaker)
+    return Assistant(
+        config,
+        listener=ScriptedListener(*utterances),
+        wake_word=TextWakeWordDetector(config.wake_word),
+        parser=create_parser(config),
+        planner=RuleBasedPlanner(config),
+        engine=ExecutionEngine(
+            RecordingDispatcher(speaker), context, confirmations=AutoApproveConfirmation()
+        ),
+        speaker=speaker,
+        feedback=TemplateFeedbackComposer(config),
+        wake_cue_is_external=wake_cue_is_external,
+    )
+
+
+def test_a_wake_word_with_nothing_after_it_is_reported(
+    config: AppConfig, speaker: RecordingSpeaker
+) -> None:
+    """An audio-gated listener only returns once the wake word has fired, so
+    an empty transcript is a failed turn, not silence. It used to return with
+    no log line and no reply - the user just stood there waiting."""
+    assistant = _assistant_hearing(config, speaker, wake_cue_is_external=True)
+
+    assistant.run_once()
+
+    assert speaker.said == [config.assistant.not_understood_response]
+    assert assistant.in_conversation, "we asked them to try again; do not make them re-wake"
+
+
+def test_silence_is_still_silence_when_the_wake_word_is_text_matched(
+    config: AppConfig, speaker: RecordingSpeaker
+) -> None:
+    """Without an audio gate the loop hears every passing moment, so an empty
+    transcript really does mean nobody spoke - saying "I didn't catch that"
+    every few seconds would be intolerable."""
+    assistant = _assistant_hearing(config, speaker, wake_cue_is_external=False)
+
+    assistant.run_once()
+
+    assert speaker.said == []
+
+
+def test_answering_the_wake_word_keeps_listening(
+    config: AppConfig, speaker: RecordingSpeaker
+) -> None:
+    """Saying "Yes?" is a promise. Without opening the conversation window the
+    follow-up arrives with no wake word in it and is thrown away, which breaks
+    saying the name, waiting for the acknowledgement, then giving the command.
+    """
+    assistant = _assistant_hearing(config, speaker, "jarvis")
+
+    assistant.run_once()
+
+    assert speaker.said == ["Yes?"]
+    assert assistant.in_conversation, "the follow-up would have been ignored"

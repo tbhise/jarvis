@@ -58,7 +58,13 @@ from core.validation import ValidationReport, validate_config
 from llm.ollama import OllamaClient
 from llm.planner import LLMPlanner
 from speech.barge_in import EnergyActivityMonitor
-from speech.listen import ConsoleListener, Listener, OpenWakeWordListener, create_listener
+from speech.listen import (
+    ConsoleListener,
+    Listener,
+    NullListener,
+    OpenWakeWordListener,
+    create_listener,
+)
 from speech.sounds import NullSoundPlayer, SoundEvent, SoundPlayer, create_sound_player
 from speech.speak import ConsoleSpeaker, InterruptibleSpeaker, Speaker, create_speaker
 from speech.wakeword import create_wake_word_detector
@@ -186,6 +192,7 @@ def build_listener(
     config: AppConfig,
     *,
     console: bool,
+    text_only: bool = False,
     on_wake: Callable[[], None] | None = None,
     on_partial: Callable[[str], None] | None = None,
 ) -> Listener:
@@ -200,9 +207,15 @@ def build_listener(
     openWakeWord, ``listen()`` only returns *after* the command has been
     captured and transcribed, so a beep played on return would arrive once
     the recording window had already closed.
+
+    ``text_only`` is the no-audio-at-all case: no microphone to open and no
+    stdin to read either, so commands can only arrive through the API. Checked
+    after ``console`` because an explicit ``--console`` still means stdin.
     """
     if console:
         return ConsoleListener()
+    if text_only:
+        return NullListener()
     listener = create_listener(config.speech, on_partial=on_partial)
     if config.wake_word.engine == "openwakeword":
         return OpenWakeWordListener(
@@ -215,6 +228,7 @@ def build_assistant(
     config: AppConfig,
     *,
     console: bool = False,
+    text_only: bool = False,
     quiet: bool = False,
     dry_run: bool = False,
     auto_approve: bool = False,
@@ -224,13 +238,24 @@ def build_assistant(
     reminders: ReminderStore | None = None,
     memory: MemoryService | None = None,
     config_service: ConfigService | None = None,
+    confirmations: ConfirmationProvider | None = None,
 ) -> Assistant:
     """Wire the whole object graph together.
 
     Swapping an implementation - a different planner, a fake speaker in tests -
     means changing exactly one line in this function.
+
+    Args:
+        console: Commands are typed on stdin rather than spoken.
+        text_only: There is no audio input at all. Like ``console`` in every
+            respect except where the commands come from - the API rather than
+            stdin - so the two share every decision below.
+        confirmations: How destructive actions get approved. Defaults to
+            prompting on stdin, which only a terminal can answer; a GUI or
+            headless caller must pass its own (see ``desktop.app``).
     """
-    speaker = build_speaker(config, quiet=quiet, interruptible=not console)
+    typed = console or text_only
+    speaker = build_speaker(config, quiet=quiet, interruptible=not typed)
     sounds = sounds or NullSoundPlayer()
     # Built before the listener and shared with the assistant: a streaming
     # recogniser publishes interim text here, the dashboard reads it.
@@ -240,6 +265,7 @@ def build_assistant(
     listener = build_listener(
         config,
         console=console,
+        text_only=text_only,
         on_wake=lambda: sounds.play(SoundEvent.WAKE),
         on_partial=transcripts.publish,
     )
@@ -263,7 +289,7 @@ def build_assistant(
     # When typing, every line is meant for the assistant - but a habitual
     # "jarvis ..." prefix should still be stripped rather than parsed.
     wake_word_settings = (
-        replace(config.wake_word, require_wake_word=False) if console else config.wake_word
+        replace(config.wake_word, require_wake_word=False) if typed else config.wake_word
     )
     wake_word = create_wake_word_detector(wake_word_settings)
 
@@ -276,7 +302,10 @@ def build_assistant(
         dry_run=dry_run,
         logger=get_logger("actions"),
     )
-    confirmations: ConfirmationProvider = (
+    # ConsoleConfirmation reads stdin, so it is only the right default for a
+    # terminal. A caller without one - the tray app - must inject its own or
+    # the first destructive action blocks forever on a prompt nobody can see.
+    confirmations = confirmations or (
         AutoApproveConfirmation() if auto_approve else ConsoleConfirmation()
     )
 
@@ -311,7 +340,8 @@ def build_assistant(
         memory=memory,
         learning=learning,
         # The openWakeWord gate plays the cue itself, at detection time.
-        wake_cue_is_external=not console and config.wake_word.engine == "openwakeword",
+        wake_cue_is_external=not typed and config.wake_word.engine == "openwakeword",
+        voice_input=not text_only,
     )
 
 

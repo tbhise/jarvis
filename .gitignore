@@ -32,3 +32,6 @@ config/commands.local.yaml
 .idea/
 Thumbs.db
 desktop.ini
+
+dist/
+

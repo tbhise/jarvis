@@ -29,6 +29,20 @@ block_cipher = None
 write_ico()
 icon = str(icon_path())
 
+
+def _openwakeword_resources():
+    """The installed openWakeWord's ``resources`` tree, or None if absent.
+
+    openWakeWord is an optional extra, so not having it must still produce a
+    build - the app falls back to text matching at runtime.
+    """
+    try:
+        import openwakeword
+    except ImportError:
+        return None
+    return pathlib.Path(openwakeword.__file__).parent / "resources"
+
+
 # (source, destination-inside-the-bundle).  Optional trees are only added when
 # they exist, so a machine with no Piper voices still produces a build.
 datas = [(str(project_root / "config"), "config")]
@@ -39,8 +53,14 @@ for source, destination in [
     (project_root / "models", "models"),  # faster-whisper / openWakeWord
     (project_root / "voices", "voices"),  # piper .onnx voices
     (project_root / "sounds", "sounds"),
+    # openWakeWord resolves its weights relative to its own package directory,
+    # so they have to land there and nowhere else.  They are downloaded on
+    # first use rather than shipped with the wheel, which is exactly why
+    # PyInstaller finds nothing to collect unless that has already happened -
+    # see the openwakeword step in docs/INSTALLATION.md.
+    (_openwakeword_resources(), "openwakeword/resources"),
 ]:
-    if source.is_dir():
+    if source is not None and source.is_dir():
         datas.append((str(source), destination))
 
 a = Analysis(

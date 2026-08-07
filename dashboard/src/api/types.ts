@@ -78,6 +78,14 @@ export interface DiagnosticsReport {
   checks: DiagnosticsCheck[]
 }
 
+/** One utterance and the verdict the assistant reached about it. */
+export interface VoiceEvent {
+  /** heard | ignored | command | warning. `ignored` = understood, but not addressed to us. */
+  kind: string
+  text: string
+  time: string
+}
+
 export interface HomeStatus {
   assistant_name: string
   running: boolean
@@ -87,6 +95,13 @@ export interface HomeStatus {
   transcript: string
   /** Interim text from a streaming recogniser; "" for one-shot backends. */
   partial: string
+  /** The last thing the assistant said back; "" before the first exchange. */
+  response: string
+  /**
+   * False when there is no microphone and commands must be typed. A mode, not
+   * a state - a text-only assistant still reports `executing` while it works.
+   */
+  voice_input: boolean
   /** Accepting follow-up commands without the wake word. */
   conversation: boolean
   voice_engine: string
@@ -95,9 +110,28 @@ export interface HomeStatus {
   cpu_percent: number
   ram_percent: number
   recent_commands: HistoryEntry[]
+  /** Recent utterances and what was decided about each, newest last. */
+  voice_log: VoiceEvent[]
   upcoming_reminders: Reminder[]
   /** True while the dashboard window is on screen - the overlay hides itself when this is true. */
   dashboard_visible: boolean
+}
+
+/** One completed turn, as POST /api/assistant/command reports it. */
+export interface TurnResult {
+  /** The command as the assistant received it. */
+  transcript: string
+  intent: string
+  /** A plan was produced - the command was understood at all. */
+  understood: boolean
+  /** Understood *and* every action succeeded. */
+  success: boolean
+  /** What the assistant said, or would have said had it been speaking. */
+  response: string
+  /** The first failure message; "" when nothing failed. */
+  detail: string
+  actions: number
+  duration: number
 }
 
 export type CatalogKind =

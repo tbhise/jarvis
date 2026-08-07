@@ -40,12 +40,12 @@ packaged desktop app, or from source for development. See
 
 ## Required software
 
-| Software | Needed for | Where |
-| --- | --- | --- |
-| Python 3.12+ | Running from source only | [python.org](https://www.python.org/downloads/) |
-| Node.js 18+ | Building the dashboard (source installs / your own builds) | [nodejs.org](https://nodejs.org/) |
-| Ollama | The optional AI planner fallback | [ollama.com](https://ollama.com) |
-| Inno Setup 6 | Building `FridaySetup.exe` yourself | [jrsoftware.org](https://jrsoftware.org/isdl.php) |
+| Software     | Needed for                                                 | Where                                            |
+| ------------ | ---------------------------------------------------------- | ------------------------------------------------ |
+| Python 3.12+ | Running from source only                                   | [python.org](https://www.python.org/downloads/)   |
+| Node.js 18+  | Building the dashboard (source installs / your own builds) | [nodejs.org](https://nodejs.org/)                 |
+| Ollama       | The optional AI planner fallback                           | [ollama.com](https://ollama.com)                  |
+| Inno Setup 6 | Building`FridaySetup.exe` yourself                       | [jrsoftware.org](https://jrsoftware.org/isdl.php) |
 
 If you just want to **use** Friday and someone already built
 `FridaySetup.exe` for you, skip straight to
@@ -237,18 +237,18 @@ once (the first time the database is created). After that:
 Key sections in `settings.yaml` (all with sensible defaults — none are
 required to get started):
 
-| Section | Controls |
-| --- | --- |
-| `speech` | Speech-to-text engine (`speech_recognition`/Google by default, `whisper` for offline), microphone tuning |
-| `tts` | Voice engine (`piper` by default), rate, volume |
-| `wake_word` | Wake word engine (`openwakeword` by default), fuzzy matching |
-| `sounds` | Startup/success/error/**wake** audio cues, each independently toggleable |
-| `security` | Command allow-list, URL schemes, path roots, confirmation policy |
-| `reminders` | Enabled, retry interval, max active |
-| `ollama` | Host, model, timeout for the AI planner fallback |
-| `learning` | Enabled, extra folders searched when teaching an unknown target |
-| `feedback` | Every spoken phrase template, by intent |
-| `assistant` | Display name (also the wake word), greetings, exit phrases |
+| Section       | Controls                                                                                                     |
+| ------------- | ------------------------------------------------------------------------------------------------------------ |
+| `speech`    | Speech-to-text engine (`speech_recognition`/Google by default, `whisper` for offline), microphone tuning |
+| `tts`       | Voice engine (`piper` by default), rate, volume                                                            |
+| `wake_word` | Wake word engine (`openwakeword` by default), fuzzy matching                                               |
+| `sounds`    | Startup/success/error/**wake** audio cues, each independently toggleable                               |
+| `security`  | Command allow-list, URL schemes, path roots, confirmation policy                                             |
+| `reminders` | Enabled, retry interval, max active                                                                          |
+| `ollama`    | Host, model, timeout for the AI planner fallback                                                             |
+| `learning`  | Enabled, extra folders searched when teaching an unknown target                                              |
+| `feedback`  | Every spoken phrase template, by intent                                                                      |
+| `assistant` | Display name (also the wake word), greetings, exit phrases                                                   |
 
 A configuration error is fatal **at startup**, with the offending key named
 directly (e.g. `commands.yaml:projects.backend: 'path' is required`) — fix
@@ -362,18 +362,18 @@ Import to restore the catalogue/settings half from a YAML export.
 
 ## Troubleshooting
 
-| Symptom | Fix |
-| --- | --- |
-| `pip install pyaudio` fails to build | `pip install pipwin && pipwin install pyaudio`, or install the matching prebuilt wheel for your Python version. |
-| `python main.py --check` reports a configuration error | The message names the exact file and key — fix it there. Nothing else needs touching. |
-| Dashboard shows a placeholder page, not the real UI | `dashboard/dist` was never built — see [step 8](#8-build-the-dashboard) / `npm run build`. |
-| `iscc` is not recognised | Inno Setup is not on PATH — call it by full path (`"C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer.iss`) or add its install directory to PATH. |
-| `python build.py` fails at the PyInstaller step | Confirm `pip install pyinstaller` succeeded and you're running it from an activated venv with `requirements.txt` installed. |
-| `python build.py` fails with `PermissionError ... _internal\...pyd` | A previous `Friday.exe` is still running and holding the file. Exit it from the tray (or `taskkill /IM Friday.exe /F`) and rebuild. |
-| **"Failed to load Python DLL `...\build\Friday\_internal\python313.dll`"** | You launched the wrong exe. `build\` is PyInstaller's scratch directory and its `Friday.exe` has no `_internal\` beside it. Run **`dist\Friday\Friday.exe`** instead — that is the complete application. |
-| Installer says Friday is already running | Right-click the tray icon → Exit, then re-run the installer — it will not overwrite a locked exe. |
-| Offline engines silently aren't being used | Expected if their optional dependency/binary is missing - `Jarvis diagnostics` names exactly which engine is active and why; see [steps 5–7](#5-whisper-requirements-optional-offline-speech) to enable them. |
-| First launch is slow | Whisper downloads and caches its model on first use; subsequent launches are fast. |
+| Symptom                                                                            | Fix                                                                                                                                                                                                                    |
+| ---------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `pip install pyaudio` fails to build                                             | `pip install pipwin && pipwin install pyaudio`, or install the matching prebuilt wheel for your Python version.                                                                                                      |
+| `python main.py --check` reports a configuration error                           | The message names the exact file and key — fix it there. Nothing else needs touching.                                                                                                                                 |
+| Dashboard shows a placeholder page, not the real UI                                | `dashboard/dist` was never built — see [step 8](#8-build-the-dashboard) / `npm run build`.                                                                                                                         |
+| `iscc` is not recognised                                                         | Inno Setup is not on PATH — call it by full path (`"C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer.iss`) or add its install directory to PATH.                                                             |
+| `python build.py` fails at the PyInstaller step                                  | Confirm`pip install pyinstaller` succeeded and you're running it from an activated venv with `requirements.txt` installed.                                                                                         |
+| `python build.py` fails with `PermissionError ... _internal\...pyd`            | A previous`Friday.exe` is still running and holding the file. Exit it from the tray (or `taskkill /IM Friday.exe /F`) and rebuild.                                                                                 |
+| **"Failed to load Python DLL `...\build\Friday\_internal\python313.dll`"** | You launched the wrong exe.`build\` is PyInstaller's scratch directory and its `Friday.exe` has no `_internal\` beside it. Run **`dist\Friday\Friday.exe`** instead — that is the complete application. |
+| Installer says Friday is already running                                           | Right-click the tray icon → Exit, then re-run the installer — it will not overwrite a locked exe.                                                                                                                    |
+| Offline engines silently aren't being used                                         | Expected if their optional dependency/binary is missing -`Jarvis diagnostics` names exactly which engine is active and why; see [steps 5–7](#5-whisper-requirements-optional-offline-speech) to enable them.         |
+| First launch is slow                                                               | Whisper downloads and caches its model on first use; subsequent launches are fast.                                                                                                                                     |
 
 For everything about actually *using* Friday once it runs, see
 [USER_MANUAL.md](USER_MANUAL.md).

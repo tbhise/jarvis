@@ -22,6 +22,8 @@ from core.branding import (
     build_app_icon,
     write_ico,
 )
+from core.models import SpeechError
+from desktop.app import _run_assistant
 from desktop.console import hide_console, show_console
 from desktop.single_instance import MUTEX_NAME, SingleInstance
 from desktop.tray import TrayApp, TrayCallbacks, build_icon_image, build_menu
@@ -246,3 +248,85 @@ def test_installer_sources_exist_in_the_repository() -> None:
     assert (root / "assets" / "friday.ico").is_file()
     # Must match what Friday.spec's COLLECT(name=...) produces.
     assert r'Source: "dist\{#AppName}\*"' in script
+
+
+# ---------------------------------------------------------------------------
+# The assistant thread: surviving a machine with no microphone
+# ---------------------------------------------------------------------------
+
+
+class _FakeAssistant:
+    """Runs, or fails the way a missing capture device makes it fail."""
+
+    def __init__(self, *, fails: bool) -> None:
+        self._fails = fails
+        self.ran = False
+        self.closed = False
+
+    def run_forever(self) -> None:
+        self.ran = True
+        if self._fails:
+            raise SpeechError("No microphone available (No Default Input Device)")
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def _app_state():
+    """An AppState with the assistant slots this test cares about."""
+    from types import SimpleNamespace
+
+    return SimpleNamespace(assistant=None, assistant_running=False)
+
+
+def test_no_microphone_falls_back_to_text_only_instead_of_going_offline() -> None:
+    """The whole point: a mic failure used to kill the assistant thread and
+    leave the dashboard reporting "offline" with no way in. Now it retries
+    without audio and stays reachable for typed commands."""
+    built: list[bool] = []
+    assistants = {False: _FakeAssistant(fails=True), True: _FakeAssistant(fails=False)}
+
+    def build(text_only: bool):
+        built.append(text_only)
+        return assistants[text_only]
+
+    state = _app_state()
+    _run_assistant(state, build)  # type: ignore[arg-type]
+
+    assert built == [False, True], "voice is tried first, text-only only as fallback"
+    assert assistants[True].ran, "the text-only assistant actually ran"
+
+
+def test_a_working_microphone_is_never_restarted_in_text_only_mode() -> None:
+    built: list[bool] = []
+
+    def build(text_only: bool):
+        built.append(text_only)
+        return _FakeAssistant(fails=False)
+
+    _run_assistant(_app_state(), build)  # type: ignore[arg-type]
+
+    assert built == [False], "a clean exit is the user leaving, not a failure"
+
+
+def test_the_assistant_slot_is_cleared_when_the_loop_ends() -> None:
+    """`/api/home` reads `state.assistant`; a stale handle would report a
+    live assistant that is not there."""
+    state = _app_state()
+
+    _run_assistant(state, lambda text_only: _FakeAssistant(fails=False))  # type: ignore[arg-type]
+
+    assert state.assistant is None
+    assert state.assistant_running is False
+
+
+def test_a_build_that_explodes_is_logged_not_raised() -> None:
+    """A broken build must never take down the tray with it."""
+
+    def build(text_only: bool):
+        raise RuntimeError("catastrophic wiring failure")
+
+    state = _app_state()
+    _run_assistant(state, build)  # type: ignore[arg-type]
+
+    assert state.assistant is None

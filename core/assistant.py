@@ -12,7 +12,10 @@ file does not change at all.
 
 from __future__ import annotations
 
+import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 from core.executor import ExecutionEngine
@@ -48,7 +51,7 @@ from core.status import SilentStatusReporter, StatusReporter
 from core.transcript import NullTranscriptRelay, TranscriptRelay
 from speech.listen import Listener
 from speech.sounds import NullSoundPlayer, SoundEvent, SoundPlayer
-from speech.speak import Speaker
+from speech.speak import NullSpeaker, Speaker
 from speech.wakeword import WakeWordDetector
 from utils.config import AppConfig
 from utils.helpers import Stopwatch, normalize_text
@@ -72,6 +75,10 @@ class Turn:
     plan: Plan
     report: ExecutionReport
     should_continue: bool = True
+    #: What the assistant said about this turn - "" when it stayed quiet.
+    #: Composed in :meth:`Assistant._finish` either way, so a caller that
+    #: suppressed the speech (``speak=False``) still gets the words back.
+    response: str = ""
 
 
 class Assistant:
@@ -97,6 +104,7 @@ class Assistant:
         wake_cue_is_external: bool = False,
         transcripts: TranscriptRelay | None = None,
         max_listen_failures: int = MAX_CONSECUTIVE_LISTEN_FAILURES,
+        voice_input: bool = True,
     ) -> None:
         self._config = config
         self._listener = listener
@@ -117,9 +125,20 @@ class Assistant:
         self._wake_cue_is_external = wake_cue_is_external
         self._transcripts = transcripts or NullTranscriptRelay()
         self._max_listen_failures = max_listen_failures
+        self._voice_input = voice_input
         self._listen_failures = 0
         self._running = False
         self._state = AssistantState.OFFLINE
+        # One turn at a time. `handle_command` is called from the loop thread
+        # *and* from the API thread (a typed command - see
+        # api/routers/assistant.py), and a turn drives the speaker and the
+        # execution engine, neither of which is safe to run twice at once.
+        # Deliberately not held across `listener.listen()`, which lives in
+        # `run_once`: a typed command should queue behind real work, never
+        # behind an idle microphone.
+        #
+        # Re-entrant because `_repeat_last` calls `handle_command` again.
+        self._turn_lock = threading.RLock()
         #: Monotonic deadline until which follow-ups need no wake word.
         #: 0.0 means "not in conversation mode".
         self._conversation_until = 0.0
@@ -127,6 +146,9 @@ class Assistant:
         #: Whisper is not streaming - this is set once per turn, the moment
         #: transcription completes, never word by word.
         self._last_transcript = ""
+        #: The most recent thing said back, spoken or not.  Lets the dashboard
+        #: show both halves of an exchange rather than only the question.
+        self._last_response = ""
         #: Monotonic time the assistant was last addressed - wake word, or a
         #: conversation-mode follow-up. 0.0 before the first one. Read by the
         #: desktop shell to decide when to surface the floating overlay, so
@@ -184,6 +206,27 @@ class Assistant:
         to stream while the user is still speaking.
         """
         return self._last_transcript
+
+    @property
+    def last_response(self) -> str:
+        """The last thing said back, or "" before anything has been.
+
+        Set whether or not it was actually spoken aloud, so a typed exchange
+        (``handle_command(..., speak=False)``) shows up in the dashboard the
+        same as a voice one.
+        """
+        return self._last_response
+
+    @property
+    def voice_input(self) -> bool:
+        """False when there is no microphone and commands must be typed.
+
+        A *mode*, not a state: a text-only assistant still reports ``thinking``
+        and ``executing`` through :attr:`state` like any other.  Surfaced
+        through ``/api/home`` so the dashboard can say "text only" instead of
+        showing a permanently idle microphone.
+        """
+        return self._voice_input
 
     @property
     def addressed_at(self) -> float:
@@ -314,12 +357,18 @@ class Assistant:
             source ran out of input, or when the microphone failed repeatedly.
         """
         self._check_reminders()
-        self._status.listening()
-        # Covers both "waiting for the wake word" and "capturing the command"
-        # as one state: Listener.listen() is a single blocking call for every
-        # engine, so the two are not separable without changing that protocol
-        # (see AssistantState.LISTENING).
-        self._state = AssistantState.LISTENING
+        if self._voice_input:
+            self._status.listening()
+            # Covers both "waiting for the wake word" and "capturing the
+            # command" as one state: Listener.listen() is a single blocking
+            # call for every engine, so the two are not separable without
+            # changing that protocol (see AssistantState.LISTENING).
+            self._state = AssistantState.LISTENING
+        # With no microphone the loop still ticks (NullListener returns silence
+        # on a timer, so reminders keep firing), but claiming LISTENING would
+        # leave the dashboard reading "Listening" essentially always - there is
+        # nothing to listen to. IDLE is the truth; typed commands arrive
+        # through `handle_command` instead.
 
         try:
             transcript = self._listener.listen()
@@ -344,6 +393,16 @@ class Assistant:
 
         if not transcript:
             self._state = AssistantState.IDLE
+            if self._wake_cue_is_external:
+                # An audio-gated listener only returns at all once the wake
+                # word has fired, so an empty transcript here is not silence -
+                # it is a turn that failed. (With transcript-matched wake
+                # words the loop hears every passing sound, and empty really
+                # does mean nobody spoke, so this must stay conditional.)
+                _LOGGER.info("Wake word fired but nothing was transcribed")
+                self._speaker.say(self._config.assistant.not_understood_response)
+                # We just asked them to try again; do not make them re-wake.
+                self._open_conversation()
             return True  # plain silence - normal in a continuous loop
 
         _LOGGER.info("Heard: %r", transcript.text)
@@ -381,6 +440,11 @@ class Assistant:
             # Bare wake word: acknowledge and wait for the actual command.
             if self._config.assistant.speak_acknowledgement:
                 self._speaker.say(self._config.assistant.acknowledgement)
+            # Saying "Yes?" is a promise to keep listening. Without opening
+            # the window here the follow-up arrives with no wake word in it
+            # and is discarded below - which breaks saying the name, waiting
+            # for the acknowledgement, and only then giving the command.
+            self._open_conversation()
             self._state = AssistantState.IDLE
             return True
 
@@ -441,9 +505,14 @@ class Assistant:
         this, so it bypasses Parser/Planner entirely and speaks directly -
         the one deliberate exception to "handlers never speak", justified by
         there being no :class:`Action` here to attach ``spoken`` to.
+
+        Under the turn lock because it speaks: a reminder firing on the loop
+        thread while a typed command is being answered on the API thread would
+        drive the speaker from two threads at once.
         """
-        for reminder in self._reminders.due():
-            self._fire_reminder(reminder.id)
+        with self._turn_lock:
+            for reminder in self._reminders.due():
+                self._fire_reminder(reminder.id)
 
     def _fire_reminder(self, reminder_id: str) -> None:
         fired = self._reminders.mark_fired(reminder_id)
@@ -452,32 +521,53 @@ class Assistant:
         _LOGGER.info("Reminder due: %r", fired.message)
         self._speaker.say(fired.spoken_prompt())
 
-    def handle_command(self, command: str) -> Turn:
+    def handle_command(
+        self, command: str, *, learn: bool = True, speak: bool = True
+    ) -> Turn:
         """Parse, plan and execute one command string.
 
         Never raises for ordinary failures: unknown commands and planning
         problems are spoken back to the user and logged.
+
+        Safe to call from another thread - one turn runs at a time.  Callers
+        that are not the loop thread should say so:
+
+        Args:
+            learn: When false, an unrecognised target is answered with "I don't
+                know how to do that yet" instead of asking the user what it
+                means.  The ask-back listens on the microphone
+                (``core.learning.SpeakerAsker``), which only the loop thread
+                owns, so the typed path must opt out.
+            speak: When false the reply is composed and returned but not said
+                aloud.  Typing a command should not make the machine talk.
         """
-        self._status.command(command)
-        self._state = AssistantState.THINKING
-        intent = self._parser.parse(command)
-        _LOGGER.info(
-            "Intent: %s (confidence %.2f) slots=%s",
-            intent.name,
-            intent.confidence,
-            dict(intent.slots),
-        )
+        with self._turn_lock:
+            self._status.command(command)
+            self._state = AssistantState.THINKING
+            intent = self._parser.parse(command)
+            _LOGGER.info(
+                "Intent: %s (confidence %.2f) slots=%s",
+                intent.name,
+                intent.confidence,
+                dict(intent.slots),
+            )
 
-        if intent.name == "repeat_last":
-            return self._repeat_last()
+            if intent.name == "repeat_last":
+                return self._repeat_last(learn=learn, speak=speak)
 
-        with Stopwatch() as watch:
-            turn = self._plan_and_execute(command, intent)
-        self._record(turn, duration=watch.elapsed)
-        return turn
+            with Stopwatch() as watch:
+                turn = self._plan_and_execute(command, intent, learn=learn, speak=speak)
+            self._record(turn, duration=watch.elapsed)
+            return turn
 
     def _plan_and_execute(
-        self, command: str, intent: Intent, *, retrying: bool = False
+        self,
+        command: str,
+        intent: Intent,
+        *,
+        retrying: bool = False,
+        learn: bool = True,
+        speak: bool = True,
     ) -> Turn:
         """Plan, run, then say what happened - exactly once.
 
@@ -495,17 +585,20 @@ class Assistant:
             # we never understood - so it gets the friendlier "I don't know how
             # to ... yet" rather than a lookup failure read aloud.
             if self._is_unresolved(intent):
-                if not retrying:
+                if not retrying and learn:
                     retried = self._try_learn_and_retry(
                         command,
                         self._learning.try_learn_target(self._unresolved_target(intent)),
+                        speak=speak,
                     )
                     if retried is not None:
                         return retried
                 return self._finish(
-                    command, intent, Plan.empty(intent.name), understood=False
+                    command, intent, Plan.empty(intent.name), understood=False, speak=speak
                 )
-            return self._finish(command, intent, Plan.empty(intent.name), reason=str(exc))
+            return self._finish(
+                command, intent, Plan.empty(intent.name), reason=str(exc), speak=speak
+            )
         except JarvisError:
             _LOGGER.exception("Planner error for %r", command)
             return self._finish(
@@ -513,30 +606,57 @@ class Assistant:
                 intent,
                 Plan.empty(intent.name),
                 reason=self._config.assistant.error_response,
+                speak=speak,
             )
 
         if not plan:
             _LOGGER.info("No plan produced for %r", command)
-            if not retrying and not intent.is_known:
+            if not retrying and learn and not intent.is_known:
                 retried = self._try_learn_and_retry(
-                    command, self._learning.try_learn_command(command)
+                    command, self._learning.try_learn_command(command), speak=speak
                 )
                 if retried is not None:
                     return retried
-            return self._finish(command, intent, plan, understood=False)
+            return self._finish(command, intent, plan, understood=False, speak=speak)
 
         _LOGGER.debug("Plan:\n%s", plan.describe())
         self._status.executing(len(plan))
         self._state = AssistantState.EXECUTING
-        report = self._engine.execute(plan)
-        return self._finish(command, intent, plan, report=report)
+        with self._speech_suppressed(speak):
+            report = self._engine.execute(plan)
+        return self._finish(command, intent, plan, report=report, speak=speak)
+
+    @contextmanager
+    def _speech_suppressed(self, speak: bool) -> Iterator[None]:
+        """Mute the speaker handlers use, for the duration of one plan.
+
+        ``_finish`` is the funnel for speech *about* an outcome, but a plan can
+        also contain SPEAK actions that are the answer itself ("what did I just
+        run?"). Those go through ``ExecutionContext.speaker``, not the funnel,
+        so silencing a typed turn means silencing both.
+
+        Swapping an attribute is safe here only because the turn lock is held:
+        one turn runs at a time, so no other turn can observe the swap. The
+        words are not lost - :meth:`_spoken_answer` recovers them from the
+        report, where the SPEAK handler records them.
+        """
+        context = self._engine.context
+        if speak:
+            yield
+            return
+        original = context.speaker
+        context.speaker = NullSpeaker()
+        try:
+            yield
+        finally:
+            context.speaker = original
 
     @staticmethod
     def _unresolved_target(intent: Intent) -> str:
         return intent.slot("spoken") or intent.slot("target")
 
     def _try_learn_and_retry(
-        self, command: str, outcome: LearningOutcome | None
+        self, command: str, outcome: LearningOutcome | None, *, speak: bool = True
     ) -> Turn | None:
         """Search -> Ask already happened; this is Remember -> Rule Planner
         next time, made to happen in the very same turn.
@@ -550,14 +670,17 @@ class Assistant:
         if outcome is None:
             return None
         _LOGGER.info("Learned %s %r", outcome.kind, outcome.key)
-        self._speaker.say(outcome.spoken)
+        if speak:
+            self._speaker.say(outcome.spoken)
         self._config = outcome.config
         self._parser = create_parser(outcome.config)
         self._engine.context.config = outcome.config
         refresh = getattr(self._planner, "refresh_config", None)
         if callable(refresh):
             refresh(outcome.config)
-        return self._plan_and_execute(command, self._parser.parse(command), retrying=True)
+        return self._plan_and_execute(
+            command, self._parser.parse(command), retrying=True, speak=speak
+        )
 
     def _finish(
         self,
@@ -568,12 +691,17 @@ class Assistant:
         report: ExecutionReport | None = None,
         reason: str = "",
         understood: bool = True,
+        speak: bool = True,
     ) -> Turn:
         """Report the outcome to the console and to the user, then return it.
 
         The single funnel for user-facing speech.  Handlers return results, the
         engine logs them, and the words are chosen here - so a plan of seven
         actions produces one sentence, not seven.
+
+        ``speak=False`` silences the funnel without bypassing it: the words are
+        still composed, still recorded, and still returned on the
+        :class:`Turn` - they just are not said out loud.
         """
         outcome = TurnOutcome(
             command=command,
@@ -586,7 +714,11 @@ class Assistant:
 
         spoken = self._feedback.compose(outcome)
         self._status.finished(success=outcome.succeeded, message=spoken)
-        if spoken:
+        # A conversational plan answers for itself, so the composer returns ""
+        # (core/feedback.py) - correct for speech, useless for a caller that
+        # wants the reply as text. Recover the answer the plan gave.
+        self._last_response = spoken or self._spoken_answer(outcome.report)
+        if spoken and speak:
             # Through the configured speaker, so barge-in still applies.
             self._state = AssistantState.SPEAKING
             self._speaker.say(spoken)
@@ -607,7 +739,20 @@ class Assistant:
                 )
                 self._memory.record_context(kind, target)
 
-        return Turn(command, intent, plan, outcome.report)
+        return Turn(command, intent, plan, outcome.report, response=self._last_response)
+
+    @staticmethod
+    def _spoken_answer(report: ExecutionReport) -> str:
+        """What the plan's own SPEAK actions said, joined into one reply.
+
+        ``actions.speech.speak`` records the line it voiced on the result, so
+        the answer survives whether or not it was actually audible.
+        """
+        return " ".join(
+            str(result.data["text"])
+            for result in report.results
+            if result.success and "text" in result.data
+        ).strip()
 
     # -- history ------------------------------------------------------------
 
@@ -634,11 +779,12 @@ class Assistant:
             )
         )
 
-    def _repeat_last(self) -> Turn:
+    def _repeat_last(self, *, learn: bool = True, speak: bool = True) -> Turn:
         """Re-run the previous command.
 
         This lives in the assistant rather than the planner because repeating
         is a control-flow decision - it re-enters the pipeline - not a plan.
+        That re-entry is why the turn lock is an ``RLock``.
         """
         previous = self._history.last()
         if previous is None:
@@ -648,12 +794,14 @@ class Assistant:
                 Intent(name="repeat_last"),
                 Plan.empty("repeat_last"),
                 reason="I have no previous command to repeat",
+                speak=speak,
             )
 
         # Narration, not feedback: the repeated command reports its own outcome.
         _LOGGER.info("Repeating: %r", previous.command)
-        self._speaker.say(f"Repeating: {previous.command}.")
-        return self.handle_command(previous.command)
+        if speak:
+            self._speaker.say(f"Repeating: {previous.command}.")
+        return self.handle_command(previous.command, learn=learn, speak=speak)
 
     # -- helpers ------------------------------------------------------------
 

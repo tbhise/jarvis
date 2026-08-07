@@ -139,6 +139,10 @@ logging:
   console_level: INFO
   max_bytes: 1048576          # 1 MB per file before rotation
   backup_count: 5
+  # Log one line per voice turn: wake confidence, how long the microphone
+  # actually recorded, and what came back. Turn this on when commands are not
+  # being heard - it says which stage lost them, without the noise of DEBUG.
+  voice_trace: false
 
 # --- Security --------------------------------------------------------------
 # Speech is never executed. Only these executables may be launched by a

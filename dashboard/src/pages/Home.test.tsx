@@ -13,6 +13,8 @@ const HOME = {
   conversation: false,
   transcript: '',
   partial: '',
+  response: '',
+  voice_input: true,
   voice_engine: 'piper',
   speech_engine: 'Whisper',
   planner: 'Rule Planner',
@@ -244,5 +246,30 @@ describe('Home', () => {
     render(<Home />)
 
     expect((await screen.findAllByText(/Friday is/)).length).toBeGreaterThan(0)
+  })
+
+  it('reads as running, not offline, when there is no microphone', async () => {
+    // The reason text-only mode exists: a mic-less machine used to report
+    // `offline`, which looks broken rather than merely quiet.
+    mockApi({ ...HOME, state: 'idle', voice_input: false })
+    render(<Home />)
+
+    expect(await screen.findByText(/Text input only/)).toBeInTheDocument()
+    expect(await screen.findByText('text only')).toBeInTheDocument()
+    expect(screen.queryByText('Offline')).not.toBeInTheDocument()
+  })
+
+  it('shows the assistant reply alongside what it heard', async () => {
+    mockApi({ ...HOME, transcript: 'open youtube', response: 'YouTube has been opened.' })
+    render(<Home />)
+
+    expect(await screen.findByText(/YouTube has been opened/)).toBeInTheDocument()
+  })
+
+  it('offers a command box so commands can be typed', async () => {
+    mockApi()
+    render(<Home />)
+
+    expect(await screen.findByLabelText('Type a command')).toBeInTheDocument()
   })
 })

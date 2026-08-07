@@ -259,7 +259,9 @@ def _one_of(value: str, allowed: Sequence[str], *, origin: str, key: str) -> str
 # Settings dataclasses
 # ---------------------------------------------------------------------------
 
-SPEECH_ENGINES = ("speech_recognition", "whisper", "console")
+# `none` is a real choice, not an absence: it runs the assistant with no audio
+# input at all, driven entirely by typed commands (speech.listen.NullListener).
+SPEECH_ENGINES = ("speech_recognition", "whisper", "console", "none")
 RECOGNIZER_BACKENDS = ("google", "sphinx", "whisper")
 TTS_ENGINES = ("pyttsx3", "piper", "console")
 WAKE_WORD_ENGINES = ("text", "always_on", "openwakeword")
@@ -362,6 +364,10 @@ class LoggingSettings:
     console_level: str = "INFO"
     max_bytes: int = 1_048_576
     backup_count: int = 5
+    #: Log a per-turn voice timeline (wake confidence, captured seconds, what
+    #: was heard) at INFO instead of DEBUG. For diagnosing "I had to say it
+    #: three times" without turning the whole application up to DEBUG.
+    voice_trace: bool = False
 
     @property
     def level_value(self) -> int:
@@ -1115,6 +1121,7 @@ def _load_logging(raw: Mapping[str, Any], base: Path) -> LoggingSettings:
         console_level=_str(data, "console_level", "INFO", origin=origin).upper(),
         max_bytes=_int(data, "max_bytes", 1_048_576, origin=origin),
         backup_count=_int(data, "backup_count", 5, origin=origin),
+        voice_trace=_bool(data, "voice_trace", False, origin=origin),
     )
 
 

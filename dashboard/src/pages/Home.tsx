@@ -22,12 +22,21 @@ import {
   BellRing,
   Cpu,
   ListChecks,
+  Keyboard,
+  Ear,
 } from 'lucide-react'
 import { api } from '../api/client'
 import { useHomeStatus } from '../hooks/useHomeStatus'
 import { useMicLevel } from '../hooks/useMicLevel'
-import type { DiagnosticsReport, HistoryEntry, HomeStatus, Reminder } from '../api/types'
+import type {
+  DiagnosticsReport,
+  HistoryEntry,
+  HomeStatus,
+  Reminder,
+  VoiceEvent,
+} from '../api/types'
 import { Orb, type OrbState } from '../components/Orb'
+import { CommandBar } from '../components/CommandBar'
 
 const ORB_STATES: readonly OrbState[] = [
   'idle',
@@ -85,15 +94,40 @@ export function Home() {
   const { level, supported } = useMicLevel(orbState === 'listening')
   const micLevel = supported ? level : undefined
 
+  // No microphone: the assistant is running normally, it just cannot hear.
+  // Reported separately from the state so `executing` still reads `executing`.
+  const textOnly = status?.voice_input === false
+
   return (
     <div className="flex flex-col gap-4 pb-1">
       <TopBar conversation={!!status?.conversation} />
 
       {/* Hero + AI status: the reference's 2.2 : 1 split. */}
       <div className="grid grid-cols-1 gap-4 xl:grid-cols-[2.2fr_1fr]">
-        <Hero status={status} orbState={orbState} level={micLevel} model={model} voice={voice} />
+        <Hero
+          status={status}
+          orbState={orbState}
+          level={micLevel}
+          model={model}
+          voice={voice}
+          textOnly={textOnly}
+        />
         <AiStatus status={status} report={report} model={model} voice={voice} />
       </div>
+
+      {/* Typing reaches the same pipeline the microphone does, so this is
+          useful with or without one - and it is the only way in without. */}
+      <Panel title="Command" icon={<Keyboard size={13} />} delay={0.05}>
+        <CommandBar placeholder={`Tell ${status?.assistant_name ?? 'Friday'} what to do…`} />
+      </Panel>
+
+      {/* Only worth the space when the microphone is live and has heard
+          something - a text-only setup has nothing to put here. */}
+      {!textOnly && !!status?.voice_log?.length && (
+        <Panel title="What I Heard" icon={<Ear size={13} />} delay={0.08}>
+          <VoiceLog events={status.voice_log} />
+        </Panel>
+      )}
 
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-[1.35fr_1fr]">
         <Panel title="Activity Timeline" icon={<Activity size={13} />} delay={0.1}>
@@ -189,16 +223,22 @@ function Hero({
   level,
   model,
   voice,
+  textOnly,
 }: {
   status: HomeStatus | null
   orbState: OrbState
   level?: number
   model: string | null
   voice: string | null
+  textOnly: boolean
 }) {
   const caption: Record<OrbState, string> = {
     listening: 'Listening…',
-    idle: status?.running ? 'Standing by' : 'The voice loop is not running',
+    idle: textOnly
+      ? 'Text input only — no microphone'
+      : status?.running
+        ? 'Standing by'
+        : 'The voice loop is not running',
     thinking: 'Thinking…',
     executing: 'Working on it…',
     speaking: 'Speaking',
@@ -206,6 +246,7 @@ function Hero({
     offline: 'Cannot reach the local API',
   }
 
+  // In text-only mode there is never a transcript, but there is a reply.
   const transcript = status?.partial || status?.transcript || ''
 
   return (
@@ -239,6 +280,8 @@ function Hero({
             <div className="flex items-center gap-2.5">
               {orbState === 'speaking' ? (
                 <Volume2 size={14} className="shrink-0 text-blue-300" />
+              ) : textOnly ? (
+                <Keyboard size={14} className="shrink-0 text-slate-500" />
               ) : (
                 <Mic
                   size={14}
@@ -258,6 +301,12 @@ function Hero({
             >
               {transcript ? `“${transcript}”` : <span className="text-slate-600">…</span>}
             </p>
+
+            {/* The other half of the exchange. Shown for spoken turns too -
+                until now the dashboard only ever showed the question. */}
+            {status?.response && (
+              <p className="mt-1 truncate text-[13px] text-cyan-300/85">↳ {status.response}</p>
+            )}
           </div>
 
           {/* Engine chips - each a real configured value. */}
@@ -265,8 +314,8 @@ function Hero({
             <Chip icon={<AudioLines size={12} />} label="Voice">
               {voice ?? status?.voice_engine ?? '—'}
             </Chip>
-            <Chip icon={<Mic size={12} />} label="STT">
-              {status?.speech_engine ?? '—'}
+            <Chip icon={textOnly ? <Keyboard size={12} /> : <Mic size={12} />} label="STT">
+              {textOnly ? 'text only' : (status?.speech_engine ?? '—')}
             </Chip>
             <Chip icon={<BrainCircuit size={12} />} label="AI">
               {model ?? '—'}
@@ -453,6 +502,50 @@ function Panel({
       </div>
       {children}
     </motion.section>
+  )
+}
+
+/* --------------------------------------------------------------------------
+   What I heard - the verdict per utterance
+   -------------------------------------------------------------------------- */
+
+/** Why an utterance did or did not become a command.
+ *
+ *  `ignored` is the one that earns this panel: the words were transcribed
+ *  perfectly and then dropped because no wake word was found. Without it that
+ *  is indistinguishable from the microphone never having heard anything. */
+const VOICE_VERDICTS: Record<string, { label: string; tone: string }> = {
+  command: { label: 'ran it', tone: 'text-cyan-300/90' },
+  heard: { label: 'heard', tone: 'text-slate-400' },
+  ignored: { label: 'ignored — no wake word', tone: 'text-amber-300/90' },
+  warning: { label: 'problem', tone: 'text-rose-300/90' },
+}
+
+function VoiceLog({ events }: { events: VoiceEvent[] }) {
+  // Newest first for reading; the API sends oldest first.
+  const ordered = [...events].reverse()
+  return (
+    <ul className="flex flex-col gap-1.5">
+      {ordered.map((event, index) => {
+        const verdict = VOICE_VERDICTS[event.kind] ?? {
+          label: event.kind,
+          tone: 'text-slate-400',
+        }
+        return (
+          <li
+            key={`${event.time}-${index}`}
+            className="panel-row flex items-baseline gap-3 rounded-xl px-3 py-2"
+          >
+            <span className="min-w-0 flex-1 truncate text-[13px] text-slate-200">
+              “{event.text}”
+            </span>
+            <span className={`label-hud shrink-0 text-[10px] ${verdict.tone}`}>
+              {verdict.label}
+            </span>
+          </li>
+        )
+      })}
+    </ul>
   )
 }
 

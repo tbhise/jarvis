@@ -12,7 +12,7 @@ assistant switches to :class:`AlwaysActiveDetector` via
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Protocol, runtime_checkable
 
 from core.logger import get_logger
@@ -154,9 +154,18 @@ class AlwaysActiveDetector:
 
 
 def create_wake_word_detector(settings: WakeWordSettings) -> WakeWordDetector:
-    """Build the detector named by ``settings.engine``."""
+    """Build the detector named by ``settings.engine``.
+
+    ``openwakeword`` and ``always_on`` have already decided the utterance is
+    for us - the audio gate fired, or every utterance counts - so the wake
+    word is not *required*. It is still usually *present*: people say "Jarvis
+    open youtube" in one breath, and the gate hands the whole phrase over.
+    A `TextWakeWordDetector` that cannot reject anything strips that leading
+    name when it is there and passes everything else through untouched, so
+    the parser never has to see it.
+    """
     if settings.engine in ("always_on", "openwakeword"):
-        return AlwaysActiveDetector()
+        return TextWakeWordDetector(replace(settings, require_wake_word=False))
     if settings.engine == "text":
         return TextWakeWordDetector(settings)
     raise SpeechError(  # pragma: no cover - guarded by config validation

@@ -148,9 +148,9 @@ def test_every_command_says_something(
         speaker.said.clear()
         assistant.handle_command(command)
         assert speaker.said, f"{command!r} produced no spoken feedback"
-        assert speaker.said[-1].endswith(
-            (".", "!", "?")
-        ), f"{command!r} ended with {speaker.said[-1]!r}"
+        assert speaker.said[-1].endswith((".", "!", "?")), (
+            f"{command!r} ended with {speaker.said[-1]!r}"
+        )
 
 
 def test_most_commands_speak_exactly_once(

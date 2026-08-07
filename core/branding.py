@@ -72,7 +72,9 @@ _STATE_COLOURS: dict[str, tuple[tuple[int, int, int, int], tuple[int, int, int, 
     "offline": ((71, 85, 105, 255), (148, 163, 184, 255)),
 }
 #: States that get a rotating highlight; idle/offline stay perfectly still.
-_ANIMATED_STATES = frozenset({"listening", "thinking", "executing", "speaking", "conversation"})
+_ANIMATED_STATES = frozenset(
+    {"listening", "thinking", "executing", "speaking", "conversation"}
+)
 _ERROR_BADGE = (244, 63, 94, 255)
 
 
@@ -139,7 +141,9 @@ def build_state_icon(
     draw.ellipse((pad, pad, box - pad, box - pad), fill=_BACKDROP)
 
     inset = box * 0.10
-    draw.ellipse((inset, inset, box - inset, box - inset), outline=ring, width=int(box * 0.055))
+    draw.ellipse(
+        (inset, inset, box - inset, box - inset), outline=ring, width=int(box * 0.055)
+    )
 
     if state in _ANIMATED_STATES:
         # A bright sweep advancing with `frame` reads as a rotating

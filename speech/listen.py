@@ -38,6 +38,7 @@ from utils.config import SpeechSettings, WakeWordSettings
 __all__ = [
     "ConsoleListener",
     "Listener",
+    "NullListener",
     "OpenWakeWordListener",
     "SpeechRecognitionListener",
     "Transcript",
@@ -308,6 +309,21 @@ class SpeechRecognitionListener:
         _LOGGER.info("Transcribed locally with Whisper instead")
         return transcript
 
+    def transcribe_pcm(self, pcm: bytes, rate: int, sample_width: int) -> Transcript:
+        """Transcribe audio that somebody else recorded.
+
+        The counterpart to :meth:`WhisperListener.transcribe_pcm`, and the
+        reason :class:`OpenWakeWordListener` no longer has to reopen the
+        microphone: the wake word gate already has the phrase on tape, so
+        asking the user to say it a second time is pure loss.
+
+        Goes through the same :meth:`_transcribe` as :meth:`listen`, so the
+        backend choice and the Google-to-Whisper fallback behave identically
+        whichever way the audio arrived.
+        """
+        audio = self._source.module.AudioData(pcm, rate, sample_width)
+        return self._transcribe(audio)
+
     def recalibrate(self) -> None:
         """Re-measure ambient noise; used by the loop to recover from silence."""
         self._source.calibrate()
@@ -446,6 +462,29 @@ class OpenWakeWordListener:
     #: frames.
     PREROLL_FRAMES = 8  # 640 ms
 
+    #: Consecutive loud frames before the endpointer believes someone is
+    #: speaking. One frame is not enough: the wake cue beep, a door, or a key
+    #: press would open the phrase and then the trailing-silence rule would
+    #: close it again before the user had said anything.
+    SPEECH_ONSET_FRAMES = 3  # 240 ms
+
+    #: How much louder than the measured room a frame must be to count as
+    #: speech, and the range that multiple is allowed to produce. The clamps
+    #: matter more than the multiplier: a dead-silent room would otherwise
+    #: make every rustle "speech", and a roaring one would swallow a whisper.
+    NOISE_MULTIPLIER = 2.5
+    MIN_ENERGY_THRESHOLD = 120
+    MAX_ENERGY_THRESHOLD = 4000
+
+    #: Weight of each new frame in the rolling noise floor. Low, because the
+    #: floor should follow the room over seconds rather than track a cough.
+    NOISE_SMOOTHING = 0.05
+
+    #: A wake score this fraction of the threshold is someone trying, not the
+    #: room; worth saying so, at most this often.
+    NEAR_MISS_FRACTION = 0.6
+    NEAR_MISS_LOG_SECONDS = 2.0
+
     def __init__(
         self,
         settings: WakeWordSettings,
@@ -467,6 +506,15 @@ class OpenWakeWordListener:
         self._stream: Any | None = None
         self._preroll: deque[bytes] = deque(maxlen=self.PREROLL_FRAMES)
         self._trace = VoiceTrace()
+        #: Rolling RMS of the room, measured from the frames that go past
+        #: while waiting for the wake word - those are non-speech by
+        #: definition, so this costs nothing extra. ``None`` until the first
+        #: frame has been read; see :meth:`_energy_threshold`.
+        self._noise_floor: float | None = None
+        #: Highest wake score seen since the last detection, and when it was
+        #: last reported. Purely for diagnosing "it did not hear me".
+        self._best_since_detection = 0.0
+        self._last_near_miss_log = 0.0
 
     def start(self) -> None:
         """Load the wake word model, open the audio stream, and pre-warm the
@@ -495,11 +543,38 @@ class OpenWakeWordListener:
         model_names = list(self._settings.words)
         if not model_names:
             raise SpeechError("wake_word.words must name at least one openWakeWord model")
+
+        # `words` defaults to the *spoken* wake words, so it routinely holds
+        # phrases with no pretrained model behind them ("hello jarvis"). Drop
+        # those with a warning instead of letting one take the whole voice
+        # loop offline while its siblings ("hey jarvis") resolve fine.
+        usable, unusable = self._resolve_models(model_names)
+        if unusable:
+            _LOGGER.warning(
+                "No openWakeWord model for %s - ignoring; listening for %s",
+                ", ".join(repr(name) for name in unusable),
+                ", ".join(repr(name) for name in usable) or "nothing",
+            )
+        if not usable:
+            available = self._pretrained_names()
+            if not available:
+                # openWakeWord ships no weights: they are downloaded on first
+                # use, which never happened here (or the bundle omitted them).
+                raise SpeechError(
+                    "No openWakeWord models are downloaded. Run: python -c "
+                    '"import openwakeword.utils as u; u.download_models()"'
+                )
+            raise SpeechError(
+                f"No openWakeWord model matches any of wake_word.words "
+                f"{model_names}. Set wake_word.words to a pretrained model name "
+                f"({', '.join(available)}) or the path to a custom .onnx model."
+            )
+
         try:
-            self._model = Model(wakeword_models=model_names, inference_framework="onnx")
+            self._model = Model(wakeword_models=usable, inference_framework="onnx")
         except Exception as exc:
             raise SpeechError(
-                f"Could not load openWakeWord model(s) {model_names}: {exc}"
+                f"Could not load openWakeWord model(s) {usable}: {exc}"
             ) from exc
 
         self._pyaudio_module = pyaudio
@@ -518,7 +593,7 @@ class OpenWakeWordListener:
             raise SpeechError(
                 f"No microphone available for wake word detection ({exc})"
             ) from exc
-        _LOGGER.info("Wake word engine ready (openWakeWord/%s)", ", ".join(model_names))
+        _LOGGER.info("Wake word engine ready (openWakeWord/%s)", ", ".join(usable))
 
         # Pre-warm the transcription model now, while nobody is waiting on it.
         if not self._inner_started:
@@ -529,6 +604,82 @@ class OpenWakeWordListener:
                 "Transcription model pre-warmed in %.0f ms",
                 (time.perf_counter() - warm) * 1000.0,
             )
+
+    @staticmethod
+    def _pretrained_filenames() -> list[str] | None:
+        """Filenames of the pretrained ONNX models present on disk.
+
+        ``None`` means the installed openWakeWord does not expose the lookup at
+        all - the signal for :meth:`_resolve_models` to stop second-guessing it
+        and let ``Model`` rule.  An empty list is different and meaningful: the
+        lookup worked and *nothing* is downloaded, which is worth its own error
+        rather than an onnxruntime "file doesn't exist" from three frames down.
+        """
+        import os
+
+        import openwakeword
+
+        paths = getattr(openwakeword, "get_pretrained_model_paths", None)
+        if paths is None:  # pragma: no cover - only on an unexpected version
+            return None
+        try:
+            return [
+                os.path.basename(path) for path in paths("onnx") if os.path.exists(path)
+            ]
+        except Exception:  # pragma: no cover - defensive
+            _LOGGER.debug("Could not list pretrained models", exc_info=True)
+            return None
+
+    @classmethod
+    def _pretrained_names(cls) -> list[str]:
+        """The pretrained model names, for naming the real options in an error."""
+        import os
+
+        return sorted(
+            os.path.splitext(name)[0].rsplit("_v", 1)[0]
+            for name in cls._pretrained_filenames() or ()
+        )
+
+    @classmethod
+    def _resolve_models(cls, names: list[str]) -> tuple[list[str], list[str]]:
+        """Split *names* into the ones openWakeWord can load and the ones it cannot.
+
+        Mirrors the matching ``openwakeword.model.Model`` does internally - an
+        existing file path, or a name whose spaces-as-underscores form appears
+        in a bundled model's filename - so an unusable entry is caught here,
+        cheaply, instead of aborting construction of the whole model set.
+
+        Duplicates are dropped: several spoken phrases routinely resolve to the
+        same model (both "friday" and "hey friday" would hit a ``hey_friday``
+        model), and loading it twice buys nothing but startup time.
+
+        When the pretrained list is unavailable every name is passed through
+        untouched, leaving the verdict to ``Model`` exactly as before.
+        """
+        import os
+
+        filenames = cls._pretrained_filenames()
+        if filenames is None:
+            return list(names), []
+
+        usable: list[str] = []
+        unusable: list[str] = []
+        seen: set[str] = set()
+        for name in names:
+            if os.path.exists(name):
+                key = os.path.splitext(os.path.basename(name))[0]
+            else:
+                needle = name.replace(" ", "_")
+                match = next((f for f in filenames if needle in f), None)
+                if match is None:
+                    unusable.append(name)
+                    continue
+                key = match
+            if key in seen:
+                continue
+            seen.add(key)
+            usable.append(name)
+        return usable, unusable
 
     def listen(self) -> Transcript:
         """Block until the wake word fires, then capture and transcribe it.
@@ -543,6 +694,10 @@ class OpenWakeWordListener:
             raise SpeechError("OpenWakeWordListener.listen() called before start()")
 
         self._trace.begin()
+        # Whatever piled up while the last turn was being planned, executed
+        # and spoken is stale by now - and on speakers it contains Friday's
+        # own reply, which the detector would happily listen to.
+        self._drain_stream()
         if not self._wait_for_wake_word():
             self._trace.emit("wake-read-error")
             return Transcript(engine="openwakeword")  # capture hiccup; loop again
@@ -556,6 +711,9 @@ class OpenWakeWordListener:
             except Exception:  # pragma: no cover - a cue must never be fatal
                 _LOGGER.debug("Wake cue failed", exc_info=True)
             self._trace.mark("beep_end")
+            # winsound.Beep blocks, and the cue is audible to the microphone:
+            # without this the first frames of the "command" are the beep.
+            self._drain_stream()
 
         pcm = self._capture_command()
         self._trace.mark("capture_ended")
@@ -564,8 +722,15 @@ class OpenWakeWordListener:
 
         transcribe = getattr(self._inner, "transcribe_pcm", None)
         if not callable(transcribe):
-            # A listener that cannot take raw audio (SpeechRecognitionListener)
-            # still works the old way; it just pays the reopen cost.
+            # Every listener shipped today implements transcribe_pcm, so this
+            # is a defect rather than a design choice: the phrase just recorded
+            # above is discarded and the microphone reopened, which means the
+            # user is asked to say the whole thing again. Loud on purpose.
+            _LOGGER.warning(
+                "%s cannot transcribe captured audio - reopening the microphone, "
+                "which will ask the user to repeat the command",
+                type(self._inner).__name__,
+            )
             self._trace.emit("delegated")
             return self._inner.listen()
 
@@ -587,6 +752,8 @@ class OpenWakeWordListener:
             while True:
                 raw = self._stream.read(self.FRAME_SAMPLES, exception_on_overflow=False)
                 self._preroll.append(raw)
+                # Nobody has said the wake word yet, so this frame is the room.
+                self._observe_noise(raw)
                 frame = np.frombuffer(raw, dtype=np.int16)
                 scores = self._model.predict(frame)
                 best = max(scores.values()) if scores else 0.0
@@ -599,10 +766,103 @@ class OpenWakeWordListener:
                         best,
                         self._settings.threshold,
                     )
+                    self._best_since_detection = 0.0
                     self._model.reset()
                     return True
+                self._note_near_miss(best)
         except OSError as exc:
             raise SpeechError(f"Wake word microphone error: {exc}") from exc
+
+    def _drain_stream(self) -> None:
+        """Discard whatever the input buffer has been holding.
+
+        PyAudio keeps recording into its buffer while we are busy elsewhere,
+        so without this the next read returns audio from seconds ago. Bounded
+        by what is already available, so it never blocks waiting for more.
+        """
+        stream = self._stream
+        if stream is None:
+            return
+        available = getattr(stream, "get_read_available", None)
+        if not callable(available):  # pragma: no cover - fakes may omit it
+            return
+        try:
+            pending = int(available())
+            while pending >= self.FRAME_SAMPLES:
+                stream.read(self.FRAME_SAMPLES, exception_on_overflow=False)
+                pending -= self.FRAME_SAMPLES
+        except OSError as exc:  # pragma: no cover - draining must never be fatal
+            _LOGGER.debug("Could not drain the audio buffer: %s", exc)
+
+    def _note_near_miss(self, best: float) -> None:
+        """Report wake attempts that almost fired.
+
+        Without this a sub-threshold score is computed every 80 ms and thrown
+        away, so "it did not hear me" produces no evidence at all - the single
+        biggest blind spot when someone reports having to repeat themselves.
+        Rate limited, and silent about the vast majority of frames, which are
+        just room noise scoring near zero.
+        """
+        if best <= self._best_since_detection:
+            return
+        self._best_since_detection = best
+        threshold = self._settings.threshold
+        if best < threshold * self.NEAR_MISS_FRACTION:
+            return  # not an attempt, just the room
+        now = time.monotonic()
+        if now - self._last_near_miss_log < self.NEAR_MISS_LOG_SECONDS:
+            return
+        self._last_near_miss_log = now
+        _LOGGER.info(
+            "Wake word almost detected (confidence %.3f < %.2f) - say it a "
+            "little more clearly, or lower wake_word.threshold",
+            best,
+            threshold,
+        )
+
+    def _observe_noise(self, raw: bytes) -> None:
+        """Fold one non-speech frame into the rolling noise floor."""
+        import audioop
+
+        level = float(audioop.rms(raw, self.SAMPLE_WIDTH))
+        if self._noise_floor is None:
+            self._noise_floor = level
+            return
+        smoothing = self.NOISE_SMOOTHING
+        self._noise_floor = (1.0 - smoothing) * self._noise_floor + smoothing * level
+
+    def _energy_threshold(self) -> int:
+        """The RMS a frame must reach to count as speech, for *this* room.
+
+        ``speech.energy_threshold`` is a fixed number chosen for a typical
+        desk. The configured value is kept as a floor rather than used
+        directly, because the same 300 that works there means "every frame is
+        speech" in a noisy room and "no frame ever is" on a quiet, low-gain
+        microphone - the two ways this endpointer fails.
+
+        Note this is deliberately *not* ``recognizer.energy_threshold``: that
+        belongs to the SpeechRecognition microphone, a different device handle
+        from the PyAudio stream these frames come from.
+        """
+        configured = self._speech.energy_threshold if self._speech else 300
+        if self._noise_floor is None:
+            return int(configured)
+        measured = self._noise_floor * self.NOISE_MULTIPLIER
+        return int(
+            min(
+                max(measured, self.MIN_ENERGY_THRESHOLD, configured * 0.5),
+                self.MAX_ENERGY_THRESHOLD,
+            )
+        )
+
+    def recalibrate(self) -> None:
+        """Forget the measured room, so the next frames re-establish it.
+
+        ``core.assistant`` calls this after a listen failure. Without it the
+        probe there finds nothing on this class and the recovery step silently
+        does nothing.
+        """
+        self._noise_floor = None
 
     def _capture_command(self) -> bytes:
         """Record until the speaker stops, from the stream already open.
@@ -617,7 +877,7 @@ class OpenWakeWordListener:
         pause_s = speech.pause_threshold if speech else 0.8
         max_s = speech.phrase_time_limit if speech else 10.0
         lead_in_s = speech.listen_timeout if speech else 6.0
-        threshold = speech.energy_threshold if speech else 300
+        threshold = self._energy_threshold()
 
         frame_s = self.FRAME_SAMPLES / self.RATE
         # Pre-roll first: this is the audio that used to be thrown away.
@@ -625,10 +885,12 @@ class OpenWakeWordListener:
         self._preroll.clear()
         self._trace.mark("capture_started")
         self._trace.fact("preroll_frames", len(frames))
+        self._trace.fact("energy_threshold", threshold)
 
         silent_for = 0.0
         spoken_for = 0.0
         heard_speech = False
+        loud_run = 0
 
         while spoken_for < max_s:
             try:
@@ -646,10 +908,18 @@ class OpenWakeWordListener:
             spoken_for += frame_s
 
             if audioop.rms(raw, self.SAMPLE_WIDTH) >= threshold:
-                heard_speech = True
-                silent_for = 0.0
+                loud_run += 1
+                # Sustained, not instantaneous. A single loud frame is the
+                # wake cue bleeding back through the speakers, or a keypress;
+                # treating it as the start of the phrase means the trailing
+                # silence rule below then fires during the user's reaction
+                # gap and the recording stops before they say anything.
+                if loud_run >= self.SPEECH_ONSET_FRAMES:
+                    heard_speech = True
+                    silent_for = 0.0
                 continue
 
+            loud_run = 0
             silent_for += frame_s
             if heard_speech and silent_for >= pause_s:
                 break  # trailing silence - the phrase is over
@@ -708,6 +978,37 @@ class ConsoleListener:
         return None
 
 
+class NullListener:
+    """Hears nothing, ever - the assistant runs on typed commands alone.
+
+    Used when there is no microphone to open (``desktop.app`` falls back to
+    this rather than letting the whole assistant die, and ``speech.engine:
+    none`` selects it deliberately).  Commands arrive through
+    :meth:`core.assistant.Assistant.handle_command` instead - from the
+    dashboard, over ``POST /api/assistant/command``.
+
+    :class:`ConsoleListener` cannot serve here: a windowed exe has no stdin,
+    where ``input()`` raises immediately rather than blocking, and the loop
+    would spin at full CPU. This returns silence on a timer instead, which
+    keeps the tick that fires due reminders (see
+    :meth:`~core.assistant.Assistant._check_reminders`) without burning a core.
+    """
+
+    #: Long enough that an idle machine stays idle, short enough that a
+    #: reminder is never noticeably late.
+    TICK_SECONDS = 0.5
+
+    def start(self) -> None:
+        _LOGGER.info("No audio input - listening is disabled, type commands instead")
+
+    def listen(self) -> Transcript:
+        time.sleep(self.TICK_SECONDS)
+        return Transcript(engine="none")
+
+    def stop(self) -> None:
+        return None
+
+
 # ---------------------------------------------------------------------------
 # Factory
 # ---------------------------------------------------------------------------
@@ -732,6 +1033,7 @@ def create_listener(
         ),
         "whisper": lambda: WhisperListener(settings),
         "console": ConsoleListener,
+        "none": NullListener,
     }
     factory = factories.get(settings.engine)
     if factory is None:  # pragma: no cover - guarded by config validation

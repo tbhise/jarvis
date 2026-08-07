@@ -137,6 +137,14 @@ def test_engine_whisper_still_means_faster_whisper(
     assert loaded.speech.engine == "whisper"
 
 
+def test_engine_none_is_a_valid_choice(config_dir: Path, workspace_root: Path) -> None:
+    """No audio input at all - the assistant runs on typed commands alone."""
+    (config_dir / "settings.yaml").write_text("speech:\n  engine: none\n", encoding="utf-8")
+    loaded = load_config(config_dir, root_dir=workspace_root)
+
+    assert loaded.speech.engine == "none"
+
+
 def test_canonical_keys_win_over_aliases(config_dir: Path, workspace_root: Path) -> None:
     (config_dir / "settings.yaml").write_text(
         "speech:\n  listen_timeout: 9\n  timeout: 1\n", encoding="utf-8"
@@ -405,3 +413,17 @@ def test_an_absolute_log_directory_still_wins(
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
 
     assert load_config(config_dir, root_dir=workspace_root).logging.directory == explicit
+
+
+def test_voice_trace_is_off_by_default(config_dir: Path, workspace_root: Path) -> None:
+    assert load_config(config_dir, root_dir=workspace_root).logging.voice_trace is False
+
+
+def test_voice_trace_can_be_turned_on(config_dir: Path, workspace_root: Path) -> None:
+    """The flag `speech/trace.py` has always documented but never had: shows
+    the per-turn voice timeline without turning everything up to DEBUG."""
+    (config_dir / "settings.yaml").write_text(
+        "logging:\n  voice_trace: true\n", encoding="utf-8"
+    )
+
+    assert load_config(config_dir, root_dir=workspace_root).logging.voice_trace is True

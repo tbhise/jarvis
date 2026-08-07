@@ -6,6 +6,7 @@ boundary (``sys.modules``), matching the pattern already used for
 
 from __future__ import annotations
 
+import logging
 import sys
 import types
 from dataclasses import replace
@@ -17,6 +18,7 @@ import main
 from core.models import SpeechError
 from speech.listen import (
     ConsoleListener,
+    NullListener,
     OpenWakeWordListener,
     SpeechRecognitionListener,
     Transcript,
@@ -490,6 +492,60 @@ def test_console_flag_wins_over_openwakeword(config: AppConfig) -> None:
 
 
 # ---------------------------------------------------------------------------
+# NullListener - no audio input at all
+# ---------------------------------------------------------------------------
+
+
+def test_the_null_listener_hears_only_silence(monkeypatch: pytest.MonkeyPatch) -> None:
+    """It must never read stdin: a windowed exe has none, and `input()` there
+    raises rather than blocking - which would spin the loop at full CPU."""
+
+    def _explode(*args: object) -> str:
+        raise AssertionError("NullListener must not read stdin")
+
+    monkeypatch.setattr("builtins.input", _explode)
+    monkeypatch.setattr(NullListener, "TICK_SECONDS", 0.01)
+
+    listener = NullListener()
+    listener.start()
+    transcript = listener.listen()
+    listener.stop()
+
+    assert not transcript, "silence, so the loop treats it as a quiet tick"
+    assert not transcript.error, "silence is not a failure - it must not be retried"
+
+
+def test_the_null_listener_paces_itself(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Returning instantly would busy-loop the assistant."""
+    slept: list[float] = []
+    monkeypatch.setattr("speech.listen.time.sleep", slept.append)
+
+    NullListener().listen()
+
+    assert slept == [NullListener.TICK_SECONDS]
+
+
+def test_the_none_engine_selects_it(config: AppConfig) -> None:
+    assert isinstance(create_listener(replace(config.speech, engine="none")), NullListener)
+
+
+def test_text_only_builds_the_null_listener(config: AppConfig) -> None:
+    wired = replace(
+        config,
+        wake_word=replace(config.wake_word, engine="openwakeword", words=("hey_computer",)),
+    )
+    listener = main.build_listener(wired, console=False, text_only=True)
+
+    assert isinstance(listener, NullListener), "no microphone is opened"
+
+
+def test_console_wins_over_text_only(config: AppConfig) -> None:
+    """`--console` is an explicit request for stdin; text-only is a fallback."""
+    listener = main.build_listener(config, console=True, text_only=True)
+    assert isinstance(listener, ConsoleListener)
+
+
+# ---------------------------------------------------------------------------
 # Voice reliability: the wake -> capture handoff (v1.0)
 # ---------------------------------------------------------------------------
 
@@ -708,3 +764,236 @@ def test_google_failure_reports_the_error_when_whisper_is_unavailable(
 
     assert not transcript.text
     assert "unavailable" in transcript.error
+
+
+# ---------------------------------------------------------------------------
+# The captured phrase must actually be used (the "say it twice" bug)
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def transcribing_sr(
+    fake_sr: FakeRecognizer, monkeypatch: pytest.MonkeyPatch
+) -> FakeRecognizer:
+    """`fake_sr` plus the pieces a real transcription needs."""
+
+    class FakeAudioData:
+        def __init__(self, frame_data: bytes, sample_rate: int, sample_width: int) -> None:
+            self.frame_data = frame_data
+            self.sample_rate = sample_rate
+            self.sample_width = sample_width
+
+    module = sys.modules["speech_recognition"]
+    module.AudioData = FakeAudioData  # type: ignore[attr-defined]
+    module.UnknownValueError = ValueError  # type: ignore[attr-defined]
+    module.RequestError = _RequestError  # type: ignore[attr-defined]
+    monkeypatch.setattr(
+        fake_sr, "recognize_google", lambda audio, **kw: "open backend", raising=False
+    )
+    return fake_sr
+
+
+def test_speech_recognition_can_transcribe_audio_it_did_not_record(
+    transcribing_sr: FakeRecognizer,
+) -> None:
+    """Without this the wake word gate has no way to hand over the phrase it
+    just recorded, so it reopens the microphone and the user says it again."""
+    listener = SpeechRecognitionListener(GOOGLE_SETTINGS)
+    listener.start()
+
+    transcript = listener.transcribe_pcm(_loud_frame(), 16000, 2)
+
+    assert transcript.text == "open backend"
+    assert transcript.engine == "google"
+
+
+def test_the_wake_gate_never_reopens_the_microphone(
+    fake_openwakeword: type[FakeOWWModel],
+    fake_pyaudio: FakePyAudio,
+    transcribing_sr: FakeRecognizer,
+) -> None:
+    """The regression guard for the whole bug.
+
+    `OpenWakeWordListener` records the command, then used to throw the
+    recording away and call `inner.listen()` for every listener that could not
+    take raw PCM - which was every listener except Whisper. That reopened the
+    microphone and waited `listen_timeout` for the user to repeat themselves.
+    """
+    inner = SpeechRecognitionListener(GOOGLE_SETTINGS)
+    listener = OpenWakeWordListener(WAKE_SETTINGS, inner=inner, speech=SPEECH_SETTINGS)
+    listener.start()
+    fake_pyaudio.stream.frames = [_loud_frame()] * 20 + [b"\x00\x00" * 1280] * 20
+    fake_openwakeword.instances[0].scores_queue = [{"hey_computer": 0.9}]
+    queued = len(transcribing_sr.captures)
+
+    transcript = listener.listen()
+
+    assert transcript.text == "open backend", "the phrase was transcribed, not discarded"
+    assert len(transcribing_sr.captures) == queued, (
+        "recognizer.listen() ran - the microphone was reopened and the user "
+        "would have been asked to repeat the command"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Endpointing: the phrase must not end before the user starts
+# ---------------------------------------------------------------------------
+
+
+def test_the_wake_beep_does_not_end_the_phrase_before_it_starts(
+    fake_openwakeword: type[FakeOWWModel], fake_pyaudio: FakePyAudio
+) -> None:
+    """The cue is audible to the microphone. Treating one loud frame as the
+    start of the phrase meant the trailing-silence rule then fired during the
+    user's reaction gap, and the recording stopped before they said anything.
+    """
+    inner = PcmInnerListener()
+    listener = OpenWakeWordListener(WAKE_SETTINGS, inner=inner, speech=SPEECH_SETTINGS)
+    listener.start()
+    quiet = b"\x00\x00" * 1280
+    # Frame 1 triggers the wake word and is consumed by the wait, so the beep
+    # has to come after it - that is the order the real stream sees, since the
+    # cue is only played once detection has already happened. Then a reaction
+    # gap longer than pause_threshold (0.3s = ~4 frames) but shorter than
+    # listen_timeout, and finally the command itself.
+    fake_pyaudio.stream.frames = (
+        [quiet] + [_loud_frame()] + [quiet] * 5 + [_loud_frame()] * 10 + [quiet] * 10
+    )
+    fake_openwakeword.instances[0].scores_queue = [{"hey_computer": 0.9}]
+
+    listener.listen()
+
+    assert inner.pcm is not None
+    frame_bytes = 1280 * 2
+    # The speech after the gap survived: capture did not stop at the beep.
+    assert len(inner.pcm) > 12 * frame_bytes, "capture ended during the reaction gap"
+
+
+def test_a_single_loud_frame_is_not_speech(
+    fake_openwakeword: type[FakeOWWModel], fake_pyaudio: FakePyAudio
+) -> None:
+    """A keypress or a door is not somebody talking."""
+    listener = OpenWakeWordListener(WAKE_SETTINGS, inner=PcmInnerListener())
+    listener.start()
+
+    assert listener.SPEECH_ONSET_FRAMES > 1
+
+
+def test_the_endpointer_follows_the_room(
+    fake_openwakeword: type[FakeOWWModel], fake_pyaudio: FakePyAudio
+) -> None:
+    """A fixed threshold means "every frame is speech" in a noisy room and
+    "no frame ever is" on a quiet microphone. The frames spent waiting for the
+    wake word are non-speech by definition, so the room is measured free."""
+    listener = OpenWakeWordListener(
+        WAKE_SETTINGS, inner=PcmInnerListener(), speech=SPEECH_SETTINGS
+    )
+    listener.start()
+    quiet_room = SPEECH_SETTINGS.energy_threshold
+
+    for _ in range(200):
+        listener._observe_noise((900).to_bytes(2, "little", signed=True) * 1280)
+    noisy = listener._energy_threshold()
+
+    listener.recalibrate()
+    for _ in range(200):
+        listener._observe_noise(b"\x00\x00" * 1280)
+    quiet = listener._energy_threshold()
+
+    assert noisy > quiet_room, "a noisy room must raise the bar for speech"
+    assert quiet < noisy, "a silent room must lower it again"
+    assert listener.MIN_ENERGY_THRESHOLD <= quiet <= listener.MAX_ENERGY_THRESHOLD
+
+
+def test_recalibrate_forgets_the_measured_room(
+    fake_openwakeword: type[FakeOWWModel], fake_pyaudio: FakePyAudio
+) -> None:
+    """core.assistant probes for this after a listen failure; without it on
+    this class the recovery step silently did nothing."""
+    listener = OpenWakeWordListener(WAKE_SETTINGS, inner=PcmInnerListener())
+    listener.start()
+    listener._observe_noise(_loud_frame())
+    assert listener._noise_floor is not None
+
+    listener.recalibrate()
+
+    assert listener._noise_floor is None
+
+
+def test_the_voice_trace_can_be_promoted_to_info(caplog: pytest.LogCaptureFixture) -> None:
+    """It records exactly the right numbers and then logged them at DEBUG,
+    which the shipped INFO level drops - so in production it wrote nothing."""
+    from speech.trace import VoiceTrace, set_voice_trace_enabled
+
+    trace = VoiceTrace().begin()
+    trace.mark("wake_detected")
+    trace.fact("wake_confidence", "0.812")
+
+    try:
+        set_voice_trace_enabled(True)
+        with caplog.at_level(logging.INFO, logger="jarvis.trace"):
+            trace.emit("ok")
+    finally:
+        set_voice_trace_enabled(False)
+
+    assert any("wake_confidence=0.812" in record.message for record in caplog.records)
+
+
+def test_the_voice_trace_stays_quiet_by_default(caplog: pytest.LogCaptureFixture) -> None:
+    from speech.trace import VoiceTrace
+
+    trace = VoiceTrace().begin()
+    trace.mark("wake_detected")
+
+    with caplog.at_level(logging.INFO, logger="jarvis.trace"):
+        trace.emit("ok")
+
+    assert not [r for r in caplog.records if r.levelno == logging.INFO]
+
+
+def test_a_wake_word_that_almost_fired_is_reported(
+    fake_openwakeword: type[FakeOWWModel],
+    fake_pyaudio: FakePyAudio,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The biggest blind spot: a sub-threshold score was computed every 80ms
+    and discarded, so "it didn't hear me" produced no evidence at all."""
+    listener = OpenWakeWordListener(WAKE_SETTINGS, inner=PcmInnerListener())
+    listener.start()
+
+    with caplog.at_level(logging.INFO, logger="jarvis.listen"):
+        listener._note_near_miss(0.42)  # threshold is 0.5
+
+    assert any("almost detected" in record.message for record in caplog.records)
+
+
+def test_room_noise_is_not_reported_as_a_near_miss(
+    fake_openwakeword: type[FakeOWWModel],
+    fake_pyaudio: FakePyAudio,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Most frames score near zero; logging those would bury the real ones."""
+    listener = OpenWakeWordListener(WAKE_SETTINGS, inner=PcmInnerListener())
+    listener.start()
+
+    with caplog.at_level(logging.INFO, logger="jarvis.listen"):
+        for score in (0.01, 0.05, 0.02):
+            listener._note_near_miss(score)
+
+    assert not [r for r in caplog.records if "almost detected" in r.message]
+
+
+def test_near_miss_reporting_is_rate_limited(
+    fake_openwakeword: type[FakeOWWModel],
+    fake_pyaudio: FakePyAudio,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Frames arrive every 80ms; one line each would be a flood."""
+    listener = OpenWakeWordListener(WAKE_SETTINGS, inner=PcmInnerListener())
+    listener.start()
+
+    with caplog.at_level(logging.INFO, logger="jarvis.listen"):
+        for score in (0.35, 0.40, 0.45, 0.48):
+            listener._note_near_miss(score)
+
+    assert len([r for r in caplog.records if "almost detected" in r.message]) == 1

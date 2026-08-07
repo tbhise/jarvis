@@ -184,17 +184,13 @@ class TemplateFeedbackComposer:
         key = intent.slot("target")
         spoken = intent.slot("spoken")
 
-        entry = (
-            {
-                IntentType.OPEN_WEBSITE: self._config.websites,
-                IntentType.OPEN_APPLICATION: self._config.applications,
-                IntentType.OPEN_PROJECT: self._config.projects,
-                IntentType.OPEN_FOLDER: self._config.folders,
-                IntentType.OPEN_WORKSPACE: self._config.routines,
-            }
-            .get(intent.type, {})
-            .get(key)
-        )
+        entry = {
+            IntentType.OPEN_WEBSITE: self._config.websites,
+            IntentType.OPEN_APPLICATION: self._config.applications,
+            IntentType.OPEN_PROJECT: self._config.projects,
+            IntentType.OPEN_FOLDER: self._config.folders,
+            IntentType.OPEN_WORKSPACE: self._config.routines,
+        }.get(intent.type, {}).get(key)
 
         display = getattr(entry, "display_name", "") if entry is not None else ""
         return display or spoken or key or "that"

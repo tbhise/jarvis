@@ -1,26 +1,38 @@
 """Voice pipeline instrumentation.
 
-One dedicated logger (``jarvis.voice.trace``) carrying wall-clock timings and
+One dedicated logger (``jarvis.trace``) carrying wall-clock timings and
 confidences for a single wake -> capture -> transcribe turn, so a report of
 "I had to repeat myself" can be answered with numbers rather than a guess.
 
 Deliberately not a metrics framework: a turn is a handful of phases, they
 happen in order on one thread, and the output has to be readable in
-``assistant.log`` next to everything else. Enable with ``logging.level:
-DEBUG`` (or set ``logging.voice_trace: true``) - see
-``core/logger.py::configure_logging``.
+``assistant.log`` next to everything else. Enable with ``logging.voice_trace:
+true`` - which is the point of the flag, since turning the whole application
+up to DEBUG to see six numbers buries them in everything else.
 """
 
 from __future__ import annotations
 
+import logging
 import time
 from dataclasses import dataclass, field
 
 from core.logger import get_logger
 
-__all__ = ["VoiceTrace"]
+__all__ = ["VoiceTrace", "set_voice_trace_enabled"]
 
-_LOGGER = get_logger("voice.trace")
+_LOGGER = get_logger(__name__)
+
+#: Set from ``logging.voice_trace`` at startup - see
+#: ``core.logger.configure_logging``. When on, a turn summary is worth an INFO
+#: line; otherwise it stays at DEBUG with everything else.
+_ENABLED = False
+
+
+def set_voice_trace_enabled(enabled: bool) -> None:
+    """Promote turn summaries to INFO so they survive the shipped log level."""
+    global _ENABLED
+    _ENABLED = enabled
 
 
 @dataclass
@@ -81,7 +93,14 @@ class VoiceTrace:
         dead = self.gap_ms("wake_detected", "capture_started")
         dead_note = f"  wake->capture={dead:.0f}ms" if dead is not None else ""
 
-        _LOGGER.debug("turn[%s] %s%s  %s", outcome, timeline, dead_note, extras)
+        _LOGGER.log(
+            logging.INFO if _ENABLED else logging.DEBUG,
+            "turn[%s] %s%s  %s",
+            outcome,
+            timeline,
+            dead_note,
+            extras,
+        )
 
         # A long dead window is the difference between "it heard me" and
         # "I had to say it three times", so it is worth more than DEBUG.

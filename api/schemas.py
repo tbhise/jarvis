@@ -96,6 +96,46 @@ class DiagnosticsReportOut(BaseModel):
     checks: list[DiagnosticsCheckOut]
 
 
+class TypedCommandIn(BaseModel):
+    """A command typed into the dashboard rather than spoken."""
+
+    #: Whitespace-only is rejected by the router so the message is ours.
+    text: str = Field(min_length=1, max_length=500)
+
+
+class TurnOut(BaseModel):
+    """One completed turn, as ``core.assistant.Turn`` reports it.
+
+    Returned with 200 even when the command failed: a command that ran and
+    did not work is a result, not a transport error.
+    """
+
+    #: The command as the assistant received it.
+    transcript: str
+    intent: str
+    #: A plan was produced - i.e. the command was understood at all.
+    understood: bool
+    #: Understood *and* every action succeeded.
+    success: bool
+    #: What the assistant said, or would have said had it been speaking.
+    response: str
+    #: The first failure message; "" when nothing failed.
+    detail: str
+    #: How many actions the plan contained.
+    actions: int
+    duration: float
+
+
+class VoiceEventOut(BaseModel):
+    """One utterance and the verdict the assistant reached about it."""
+
+    #: heard | ignored | command | warning. `ignored` is the interesting one -
+    #: it means the words were understood but not addressed to the assistant.
+    kind: str
+    text: str
+    time: str
+
+
 class HomeStatusOut(BaseModel):
     assistant_name: str
     running: bool
@@ -110,12 +150,23 @@ class HomeStatusOut(BaseModel):
     #: Interim text while a streaming recogniser is mid-phrase; "" otherwise,
     #: and superseded by `transcript` when the phrase completes.
     partial: str
+    #: The last thing the assistant said back, spoken or typed; "" before the
+    #: first exchange.
+    response: str
+    #: False when there is no microphone and commands must be typed. A mode,
+    #: not a state - a text-only assistant still reports `executing` while it
+    #: works. The dashboard uses this to say "text only" rather than showing a
+    #: microphone that will never hear anything.
+    voice_input: bool
     voice_engine: str
     speech_engine: str
     planner: str
     cpu_percent: float
     ram_percent: float
     recent_commands: list[HistoryEntryOut]
+    #: Recent utterances with their verdicts, newest last - including the ones
+    #: that were heard and then ignored, which appear nowhere else.
+    voice_log: list[VoiceEventOut]
     upcoming_reminders: list[ReminderOut]
     #: True while the dashboard window is on screen - the floating overlay
     #: hides itself rather than duplicate what the dashboard already shows.

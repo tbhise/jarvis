@@ -67,7 +67,14 @@ Source: "dist\{#AppName}\*"; DestDir: "{app}"; \
 Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExeName}"
 Name: "{group}\{cm:UninstallProgram,{#AppName}}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Tasks: desktopicon
-Name: "{userstartup}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Tasks: startupicon
+; `auto`, not `user`: an elevated install resolves {userstartup} to the Startup
+; folder of whoever elevated, which is often not the person who will use the
+; app - the shortcut would silently never fire for them. {autostartup} follows
+; the install mode like {autopf} and {autodesktop} above, so a per-machine
+; install starts it for each user who signs in and a per-user install only for
+; them. Sessions do not collide: the single-instance mutex is session-local
+; (no `Global\` prefix - see desktop/single_instance.py).
+Name: "{autostartup}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Tasks: startupicon
 
 [Run]
 Filename: "{app}\{#AppExeName}"; \

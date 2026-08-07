@@ -59,6 +59,12 @@ def configure_logging(settings: LoggingSettings) -> logging.Logger:
     log_directory: Path = settings.directory
     log_directory.mkdir(parents=True, exist_ok=True)
 
+    # Imported here rather than at module scope: speech.trace imports this
+    # module for get_logger, so a top-level import would be circular.
+    from speech.trace import set_voice_trace_enabled
+
+    set_voice_trace_enabled(settings.voice_trace)
+
     logger = logging.getLogger(LOGGER_NAMESPACE)
     logger.setLevel(logging.DEBUG)
     logger.propagate = False

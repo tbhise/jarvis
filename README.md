@@ -957,7 +957,7 @@ touches `data/friday.db` directly. Interactive docs at `/api/docs`.
 | `/api/applications`, `/folders`, `/projects`, `/websites`, `/workspaces`, `/drives` | `GET`, `GET/{key}`, `PUT/{key}`, `DELETE/{key}`, `PATCH /{key}/enabled` — one generic router (`api/routers/catalog.py`) for all six |
 | `/api/commands` | Custom intent definitions |
 | `/api/settings/{section}` | Any `settings.yaml` section; `POST /export`, `POST /import` for YAML backup |
-| `/api/assistant` | Name, wake words, greetings; `/running` reports the voice loop's state |
+| `/api/assistant` | Name, wake words, greetings; `/running` reports the voice loop's state; `POST /command` runs a typed command through the same pipeline speech uses |
 | `/api/reminders` | Create, list, acknowledge, delete |
 | `/api/history` | `GET` recent, `GET /search?q=` |
 | `/api/diagnostics` | Microphone, speaker, database, configuration, projects, applications, reminder engine |
@@ -984,7 +984,7 @@ npm run lint      # oxlint
 
 | Section | What it does |
 | --- | --- |
-| Home | Animated AI orb reflecting the assistant's real state (idle/listening/thinking/executing/speaking/offline, polled from `/api/home`), engine cards, CPU/memory gauges, command timeline, reminder countdowns, subsystem status |
+| Home | Animated AI orb reflecting the assistant's real state (idle/listening/thinking/executing/speaking/offline, polled from `/api/home`), a command box for typing commands instead of speaking them, engine cards, CPU/memory gauges, command timeline, reminder countdowns, subsystem status |
 | Assistant | Name, wake words, greetings, speech/voice engine, start-with-Windows |
 | Projects / Applications / Folders / Websites / Workspaces | Add/edit/delete/enable/search — one generic `CatalogPage` component per kind, mirroring the API's generic catalog router |
 | Commands | Custom intent patterns |
@@ -1580,6 +1580,27 @@ engine actually running, not the one merely configured. See
 [docs/INSTALLATION.md](docs/INSTALLATION.md) for installing each optional
 piece, and [Migrating an existing install](#migrating-an-existing-install)
 below if you set your database up before v1.0.
+
+### No microphone at all
+
+Voice is the way in, not the only way. `speech.engine: none` runs the whole
+pipeline with no audio input (`speech.listen.NullListener`), driven entirely
+by typed commands — the Home page's command box, or `POST
+/api/assistant/command` directly. `--console` is the terminal equivalent,
+reading stdin.
+
+The tray app does this for you: if the microphone cannot be opened at
+startup, `desktop/app.py::_run_assistant` restarts the assistant in
+text-only mode rather than exiting. The dashboard then reports
+`voice_input: false` and reads "Ready", not "Offline" — everything except
+listening still works.
+
+Typed commands take the same path a spoken one does
+(`Assistant.handle_command`), one turn at a time, so a typed command and a
+spoken one can never run at once. Two differences, both deliberate: the
+reply comes back as text rather than being spoken, and an unrecognised
+target is answered with "I don't know how to do that yet" instead of asking
+you what it means out loud.
 
 ### Migrating an existing install
 

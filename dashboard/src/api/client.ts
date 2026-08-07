@@ -21,6 +21,7 @@ import type {
   Reminder,
   ReminderCreate,
   SettingsSection,
+  TurnResult,
   Voice,
 } from './types'
 
@@ -63,6 +64,12 @@ export const api = {
     set: (data: Record<string, unknown>) =>
       request<AssistantIdentity>('/api/assistant', json({ data })),
     running: () => request<{ running: boolean }>('/api/assistant/running'),
+    /** Run a typed command. Resolves once the turn is finished. */
+    command: (text: string) =>
+      request<TurnResult>('/api/assistant/command', {
+        method: 'POST',
+        body: JSON.stringify({ text }),
+      }),
   },
 
   settings: {

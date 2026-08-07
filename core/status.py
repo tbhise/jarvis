@@ -14,14 +14,19 @@ reason, so consecutive identical prompts are suppressed.
 from __future__ import annotations
 
 import sys
+import threading
+from collections import deque
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Protocol, TextIO, runtime_checkable
 
 __all__ = [
     "ConsoleStatusReporter",
+    "RecordingStatusReporter",
     "SessionInfo",
     "SilentStatusReporter",
     "StatusReporter",
+    "VoiceEvent",
     "supports_emoji",
 ]
 
@@ -98,6 +103,69 @@ class StatusReporter(Protocol):
 
     def stopped(self) -> None:
         """The loop has ended."""
+
+
+@dataclass(frozen=True, slots=True)
+class VoiceEvent:
+    """One thing the assistant heard, and what it decided about it."""
+
+    #: heard | ignored | command | warning - what happened to this utterance.
+    kind: str
+    text: str
+    at: datetime
+
+
+class RecordingStatusReporter:
+    """Keeps the last few utterances so a GUI can show them.
+
+    The tray app has no terminal, so ``ConsoleStatusReporter`` writes to a
+    stdout nobody can see and ``SilentStatusReporter`` discards everything -
+    which means "I heard you and ignored you, there was no wake word" and "I
+    heard you and ran it" look identical to anyone not reading the log file.
+    This keeps a short ring buffer that ``/api/home`` can publish.
+
+    Written from the assistant thread and read from an API thread, so the
+    deque is guarded; ``maxlen`` keeps it bounded without any eviction logic.
+    """
+
+    def __init__(self, limit: int = 12) -> None:
+        self._events: deque[VoiceEvent] = deque(maxlen=limit)
+        self._lock = threading.Lock()
+
+    def _record(self, kind: str, text: str) -> None:
+        if not text.strip():
+            return
+        with self._lock:
+            self._events.append(VoiceEvent(kind, text.strip(), datetime.now(UTC)))
+
+    def recent(self) -> list[VoiceEvent]:
+        """Newest last - the order a transcript log reads in."""
+        with self._lock:
+            return list(self._events)
+
+    def ready(self, name: str) -> None: ...
+
+    def listening(self) -> None: ...
+
+    def heard(self, text: str) -> None:
+        self._record("heard", text)
+
+    def ignored(self, text: str) -> None:
+        self._record("ignored", text)
+
+    def command(self, text: str) -> None:
+        self._record("command", text)
+
+    def executing(self, steps: int) -> None: ...
+
+    def finished(self, *, success: bool, message: str = "") -> None: ...
+
+    def notice(self, message: str) -> None: ...
+
+    def warning(self, message: str) -> None:
+        self._record("warning", message)
+
+    def stopped(self) -> None: ...
 
 
 class SilentStatusReporter:

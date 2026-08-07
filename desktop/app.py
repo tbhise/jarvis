@@ -18,6 +18,7 @@ import os
 import threading
 import time
 import webbrowser
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 
@@ -25,11 +26,14 @@ import uvicorn
 
 from api.app import create_app
 from api.state import AppState
+from core.assistant import Assistant
 from core.branding import PRODUCT_NAME, VERSION
 from core.config_service import ConfigService
+from core.executor import DenyAllConfirmation
 from core.history import SqliteCommandHistory
 from core.logger import configure_logging, get_logger
 from core.memory import MemoryService
+from core.models import SpeechError
 from core.reminders import SqliteReminderStore
 from desktop.console import hide_console
 from desktop.tray import TrayApp, TrayCallbacks
@@ -75,47 +79,91 @@ def _start_api_server(state: AppState, *, port: int) -> uvicorn.Server:
     return server
 
 
+def _build_assistant(state: AppState, *, text_only: bool) -> Assistant:
+    """Compose the assistant for the tray app."""
+    from main import build_assistant
+
+    config = state.config_service.config
+    return build_assistant(
+        config,
+        # NOT quiet: `quiet=True` swaps the real TTS engine for
+        # ConsoleSpeaker, which writes to a stdout a windowed exe does
+        # not have - the packaged app would run mute. The console is
+        # hidden separately (desktop.console.hide_console).
+        quiet=False,
+        text_only=text_only,
+        history=state.history,
+        reminders=state.reminders,
+        memory=state.memory,
+        config_service=state.config_service,
+        # Audio cues are the only feedback a tray-only app can give
+        # before you open the dashboard; the CLI wires these too.
+        sounds=create_sound_player(config.sounds),
+        # Without this the tray app gets SilentStatusReporter and every
+        # "heard X" / "ignored X, no wake word" is computed and thrown away -
+        # the only signals that distinguish "it never heard you" from "it
+        # heard you and decided you were talking to someone else".
+        status=state.voice_log,
+        # There is no stdin to prompt on: the default ConsoleConfirmation
+        # would block the whole assistant forever on the first destructive
+        # action. Refusing is the safe answer, and it is reported back
+        # through the normal feedback path ("Cancelled - not confirmed")
+        # rather than silently. Set `security.confirm_destructive: false`
+        # to allow them outright.
+        confirmations=DenyAllConfirmation(),
+    )
+
+
+def _run_assistant(state: AppState, build: Callable[[bool], Assistant]) -> None:
+    """Run the assistant, falling back to text-only if there is no microphone.
+
+    A machine with no capture device fails inside ``Assistant.start()``, which
+    re-raises out of ``run_forever`` - and that used to be the end of the
+    assistant entirely, leaving the dashboard reporting "offline" with no way
+    to ask it anything. Instead the second attempt drops audio input and keeps
+    the pipeline alive on typed commands (``POST /api/assistant/command``).
+
+    Split out of the thread and given an injected *build* so the fallback can
+    be tested without one.
+    """
+    assistant: Assistant | None = None
+    try:
+        for text_only in (False, True):
+            try:
+                assistant = build(text_only)
+                state.assistant = assistant
+                state.assistant_running = True
+                assistant.run_forever()
+            except SpeechError as exc:
+                if text_only:
+                    raise  # NullListener cannot fail - something else is wrong
+                _LOGGER.warning("No voice input (%s) - continuing in text-only mode", exc)
+                continue
+            return  # stopped normally: an exit phrase, or the loop was told to
+    except Exception:
+        _LOGGER.exception("Assistant loop stopped")
+    finally:
+        state.assistant_running = False
+        state.assistant = None
+        # run_forever() shuts itself down on the way out; this only
+        # matters when build() itself raised partway through.
+        if assistant is not None:
+            try:
+                assistant.close()
+            except Exception:
+                _LOGGER.debug("Assistant cleanup failed", exc_info=True)
+
+
 def _start_assistant(state: AppState) -> None:
     """Run the voice loop on a daemon thread.  A missing microphone must
     never take down the tray or the dashboard, so failures are logged only."""
-    from main import build_assistant
-
-    def _loop() -> None:
-        assistant = None
-        config = state.config_service.config
-        try:
-            assistant = build_assistant(
-                config,
-                # NOT quiet: `quiet=True` swaps the real TTS engine for
-                # ConsoleSpeaker, which writes to a stdout a windowed exe does
-                # not have - the packaged app would run mute. The console is
-                # hidden separately (desktop.console.hide_console).
-                quiet=False,
-                history=state.history,
-                reminders=state.reminders,
-                memory=state.memory,
-                config_service=state.config_service,
-                # Audio cues are the only feedback a tray-only app can give
-                # before you open the dashboard; the CLI wires these too.
-                sounds=create_sound_player(config.sounds),
-            )
-            state.assistant = assistant
-            state.assistant_running = True
-            assistant.run_forever()
-        except Exception:
-            _LOGGER.exception("Assistant loop stopped")
-        finally:
-            state.assistant_running = False
-            state.assistant = None
-            # run_forever() shuts itself down on the way out; this only
-            # matters when build_assistant() itself raised partway through.
-            if assistant is not None:
-                try:
-                    assistant.close()
-                except Exception:
-                    _LOGGER.debug("Assistant cleanup failed", exc_info=True)
-
-    threading.Thread(target=_loop, daemon=True, name="assistant").start()
+    threading.Thread(
+        target=lambda: _run_assistant(
+            state, lambda text_only: _build_assistant(state, text_only=text_only)
+        ),
+        daemon=True,
+        name="assistant",
+    ).start()
 
 
 class OverlayBridge:
@@ -187,9 +235,7 @@ def _start_state_sync(
 
         while True:
             assistant = state.assistant
-            current = (
-                assistant.state.value if assistant else AssistantState.OFFLINE.value
-            )
+            current = assistant.state.value if assistant else AssistantState.OFFLINE.value
 
             # Deliberately three independent try blocks, not one: a failure
             # reading history or drawing the tray glyph must never skip the
@@ -406,7 +452,9 @@ def _run_window_or_tray(
             start_hidden=not debug,
             geometry=geometry,
             on_geometry_change=remember_geometry,
-            on_visibility_change=lambda visible: setattr(state, "dashboard_visible", visible),
+            on_visibility_change=lambda visible: setattr(
+                state, "dashboard_visible", visible
+            ),
             hide_on_close=lambda: not shutting_down.is_set(),
         )
         # Independent of the dashboard window - floats above other apps
